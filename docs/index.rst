@@ -117,6 +117,7 @@ Quick Links
 
 * 🚀 :doc:`quickstart` - Get started in 5 minutes
 * 📖 :doc:`tutorials/add_new_op` - **How to add a new operator** (step-by-step)
+* ⚡ :doc:`tutorials/mxfp4_kernel` - **How to create MXFP4 kernels** (quantization + GEMM)
 * 🔧 :doc:`api/attention` - Flash Attention API
 * 💡 :doc:`tutorials/basic_usage` - Basic usage examples
 
