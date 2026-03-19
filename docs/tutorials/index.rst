@@ -16,6 +16,7 @@ Learn AITER through hands-on examples.
    :caption: Advanced Topics
 
    add_new_op
+   mxfp4_kernel
    moe_tutorial
    custom_kernels
    quantization
@@ -43,6 +44,7 @@ Advanced Topics
 ^^^^^^^^^^^^^^^
 
 * :doc:`add_new_op` - **How to add a new operator** (step-by-step guide)
+* :doc:`mxfp4_kernel` - **How to create and use MXFP4 kernels** (quantization + GEMM)
 * :doc:`moe_tutorial` - Mixture of Experts optimization
 * :doc:`custom_kernels` - Writing custom ROCm kernels
 * :doc:`quantization` - INT8 quantization for inference
