@@ -1,12 +1,15 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
-import triton.language as tl
-from aiter.ops.triton.utils._triton.kernel_repr import make_kernel_repr
-from aiter.ops.triton.utils._triton.pid_preprocessing import pid_grid, remap_xcd
-from aiter.ops.triton.utils.gemm_config_utils import get_gemm_config
-
 import triton
+import triton.language as tl
+
+from aiter.ops.triton._triton_kernels.common.pid_preprocessing import (
+    pid_grid,
+    remap_xcd,
+)
+from aiter.ops.triton.utils._triton.kernel_repr import make_kernel_repr
+from aiter.ops.triton.utils.gemm_config_utils import get_gemm_config
 
 _gemm_afp4wfp4_repr = make_kernel_repr(
     "_gemm_afp4wfp4_kernel",
@@ -66,6 +69,7 @@ def _gemm_afp4wfp4_kernel(
     waves_per_eu: tl.constexpr,
     matrix_instr_nonkdim: tl.constexpr,
     cache_modifier: tl.constexpr,
+    NUM_XCDS: tl.constexpr,
 ):
     """
     Kernel for computing the matmul C = A x B.
@@ -92,7 +96,7 @@ def _gemm_afp4wfp4_kernel(
     # This is done in a grouped ordering to promote L2 data reuse.
     pid_unified = tl.program_id(axis=0)
     # remap so that XCDs get continous chunks of pids (of CHUNK_SIZE).
-    pid_unified = remap_xcd(pid_unified, GRID_MN * NUM_KSPLIT, NUM_XCDS=8)
+    pid_unified = remap_xcd(pid_unified, GRID_MN * NUM_KSPLIT, NUM_XCDS=NUM_XCDS)
 
     pid_k = pid_unified % NUM_KSPLIT
     pid = pid_unified // NUM_KSPLIT
@@ -140,10 +144,26 @@ def _gemm_afp4wfp4_kernel(
         )
 
         accumulator = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=tl.float32)
+        offs_scale_k = tl.arange(0, BLOCK_SIZE_K // SCALE_GROUP_SIZE)
 
         for k in range(pid_k * num_k_iter, (pid_k + 1) * num_k_iter):
-            a_scales = tl.load(a_scale_ptrs)
-            b_scales = tl.load(b_scale_ptrs, cache_modifier=cache_modifier)
+            # Load scales, masking OOB when K is not aligned to BLOCK_SIZE_K.
+            # OOB scales could contain 0xFF (NaN in e8m0) which propagates
+            # through dot_scaled even when the corresponding data is zero.
+            if EVEN_K:
+                a_scales = tl.load(a_scale_ptrs)
+                b_scales = tl.load(b_scale_ptrs, cache_modifier=cache_modifier)
+            else:
+                scale_mask = offs_scale_k[None, :] < (
+                    2 * K // SCALE_GROUP_SIZE - k * (BLOCK_SIZE_K // SCALE_GROUP_SIZE)
+                )
+                a_scales = tl.load(a_scale_ptrs, mask=scale_mask, other=127)
+                b_scales = tl.load(
+                    b_scale_ptrs,
+                    mask=scale_mask,
+                    other=127,
+                    cache_modifier=cache_modifier,
+                )
 
             # Load the next block of A and B, generate a mask by checking the K dimension.
             # If it is out of bounds, set it to 0.
@@ -180,7 +200,7 @@ def _gemm_afp4wfp4_kernel(
             c_ptr
             + stride_cm * offs_cm[:, None]
             + stride_cn * offs_cn[None, :]
-            + pid_k * stride_ck
+            + pid_k.to(tl.int64) * stride_ck
         )
         c_mask = (offs_cm[:, None] < M) & (offs_cn[None, :] < N)
         tl.store(c_ptrs, c, mask=c_mask)
@@ -244,6 +264,7 @@ def _gemm_afp4wfp4_kernel_preshuffle_scales(
     waves_per_eu: tl.constexpr,
     matrix_instr_nonkdim: tl.constexpr,
     cache_modifier: tl.constexpr,
+    NUM_XCDS: tl.constexpr,
 ):
     """
     Kernel for computing the matmul C = A x B.
@@ -269,7 +290,7 @@ def _gemm_afp4wfp4_kernel_preshuffle_scales(
     # Map program ids `pid` to the block of C it should compute.
     # This is done in a grouped ordering to promote L2 data reuse.
     pid_unified = tl.program_id(axis=0)
-    pid_unified = remap_xcd(pid_unified, GRID_MN * NUM_KSPLIT, NUM_XCDS=8)
+    pid_unified = remap_xcd(pid_unified, GRID_MN * NUM_KSPLIT, NUM_XCDS=NUM_XCDS)
     pid_k = pid_unified % NUM_KSPLIT
     pid = pid_unified // NUM_KSPLIT
     num_pid_m = tl.cdiv(M, BLOCK_SIZE_M)
@@ -337,15 +358,35 @@ def _gemm_afp4wfp4_kernel_preshuffle_scales(
             )
 
         accumulator = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=tl.float32)
+        offs_scale_k = tl.arange(0, BLOCK_SIZE_K // SCALE_GROUP_SIZE)
+        offs_shuffled_scale_k = tl.arange(0, BLOCK_SIZE_K // SCALE_GROUP_SIZE * 32)
 
         for k in range(pid_k * num_k_iter, (pid_k + 1) * num_k_iter):
-            if BLOCK_SIZE_M < 32:
-                a_scales = tl.load(a_scale_ptrs)
-            else:
-                a_scales = (
-                    tl.load(a_scale_ptrs)
+            # Load scales, masking OOB when K is not aligned to BLOCK_SIZE_K.
+            # OOB scales could contain 0xFF (NaN in e8m0) which propagates
+            # through dot_scaled even when the corresponding data is zero.
+            if EVEN_K:
+                if BLOCK_SIZE_M < 32:
+                    a_scales = tl.load(a_scale_ptrs)
+                else:
+                    a_scales = (
+                        tl.load(a_scale_ptrs)
+                        .reshape(
+                            BLOCK_SIZE_M // 32,
+                            BLOCK_SIZE_K // SCALE_GROUP_SIZE // 8,
+                            4,
+                            16,
+                            2,
+                            2,
+                            1,
+                        )
+                        .permute(0, 5, 3, 1, 4, 2, 6)
+                        .reshape(BLOCK_SIZE_M, BLOCK_SIZE_K // SCALE_GROUP_SIZE)
+                    )
+                b_scales = (
+                    tl.load(b_scale_ptrs, cache_modifier=cache_modifier)
                     .reshape(
-                        BLOCK_SIZE_M // 32,
+                        BLOCK_SIZE_N // 32,
                         BLOCK_SIZE_K // SCALE_GROUP_SIZE // 8,
                         4,
                         16,
@@ -354,22 +395,52 @@ def _gemm_afp4wfp4_kernel_preshuffle_scales(
                         1,
                     )
                     .permute(0, 5, 3, 1, 4, 2, 6)
-                    .reshape(BLOCK_SIZE_M, BLOCK_SIZE_K // SCALE_GROUP_SIZE)
+                    .reshape(BLOCK_SIZE_N, BLOCK_SIZE_K // SCALE_GROUP_SIZE)
                 )
-            b_scales = (
-                tl.load(b_scale_ptrs, cache_modifier=cache_modifier)
-                .reshape(
-                    BLOCK_SIZE_N // 32,
-                    BLOCK_SIZE_K // SCALE_GROUP_SIZE // 8,
-                    4,
-                    16,
-                    2,
-                    2,
-                    1,
+            else:
+                shuffled_scale_mask = offs_shuffled_scale_k[None, :] < (
+                    2 * K - k * BLOCK_SIZE_K
                 )
-                .permute(0, 5, 3, 1, 4, 2, 6)
-                .reshape(BLOCK_SIZE_N, BLOCK_SIZE_K // SCALE_GROUP_SIZE)
-            )
+                if BLOCK_SIZE_M < 32:
+                    a_scale_mask = offs_scale_k[None, :] < (
+                        2 * K // SCALE_GROUP_SIZE
+                        - k * (BLOCK_SIZE_K // SCALE_GROUP_SIZE)
+                    )
+                    a_scales = tl.load(a_scale_ptrs, mask=a_scale_mask, other=127)
+                else:
+                    a_scales = (
+                        tl.load(a_scale_ptrs, mask=shuffled_scale_mask, other=127)
+                        .reshape(
+                            BLOCK_SIZE_M // 32,
+                            BLOCK_SIZE_K // SCALE_GROUP_SIZE // 8,
+                            4,
+                            16,
+                            2,
+                            2,
+                            1,
+                        )
+                        .permute(0, 5, 3, 1, 4, 2, 6)
+                        .reshape(BLOCK_SIZE_M, BLOCK_SIZE_K // SCALE_GROUP_SIZE)
+                    )
+                b_scales = (
+                    tl.load(
+                        b_scale_ptrs,
+                        mask=shuffled_scale_mask,
+                        other=127,
+                        cache_modifier=cache_modifier,
+                    )
+                    .reshape(
+                        BLOCK_SIZE_N // 32,
+                        BLOCK_SIZE_K // SCALE_GROUP_SIZE // 8,
+                        4,
+                        16,
+                        2,
+                        2,
+                        1,
+                    )
+                    .permute(0, 5, 3, 1, 4, 2, 6)
+                    .reshape(BLOCK_SIZE_N, BLOCK_SIZE_K // SCALE_GROUP_SIZE)
+                )
 
             # Load the next block of A and B, generate a mask by checking the K dimension.
             # If it is out of bounds, set it to 0.
@@ -406,7 +477,7 @@ def _gemm_afp4wfp4_kernel_preshuffle_scales(
             c_ptr
             + stride_cm * offs_cm[:, None]
             + stride_cn * offs_cn[None, :]
-            + pid_k * stride_ck
+            + pid_k.to(tl.int64) * stride_ck
         )
         c_mask = (offs_cm[:, None] < M) & (offs_cn[None, :] < N)
         tl.store(c_ptrs, c, mask=c_mask, cache_modifier=".wt")
@@ -470,6 +541,7 @@ def _gemm_afp4wfp4_preshuffle_kernel(
     waves_per_eu: tl.constexpr,
     matrix_instr_nonkdim: tl.constexpr,
     cache_modifier: tl.constexpr,
+    NUM_XCDS: tl.constexpr,
 ):
     """
     Kernel for computing the matmul C = A x B.
@@ -495,7 +567,7 @@ def _gemm_afp4wfp4_preshuffle_kernel(
     # Map program ids `pid` to the block of C it should compute.
     # This is done in a grouped ordering to promote L2 data reuse.
     pid_unified = tl.program_id(axis=0)
-    pid_unified = remap_xcd(pid_unified, GRID_MN * NUM_KSPLIT, NUM_XCDS=8)
+    pid_unified = remap_xcd(pid_unified, GRID_MN * NUM_KSPLIT, NUM_XCDS=NUM_XCDS)
     pid_k = pid_unified % NUM_KSPLIT
     pid = pid_unified // NUM_KSPLIT
     num_pid_m = tl.cdiv(M, BLOCK_SIZE_M)
@@ -643,69 +715,10 @@ def _gemm_afp4wfp4_preshuffle_kernel(
             c_ptr
             + stride_cm * offs_cm[:, None]
             + stride_cn * offs_cn[None, :]
-            + pid_k * stride_ck
+            + pid_k.to(tl.int64) * stride_ck
         )
         c_mask = (offs_cm[:, None] < M) & (offs_cn[None, :] < N)
         tl.store(c_ptrs, c, mask=c_mask, cache_modifier=".wt")
-
-
-_gemm_afp4wfp4_reduce_repr = make_kernel_repr(
-    "_gemm_afp4wfp4_reduce_kernel",
-    [
-        "BLOCK_SIZE_M",
-        "BLOCK_SIZE_N",
-        "ACTUAL_KSPLIT",
-        "MAX_KSPLIT",
-    ],
-)
-
-
-@triton.heuristics({})  # dummy heuristics to invoke kernel re-naming
-@triton.jit(repr=_gemm_afp4wfp4_reduce_repr)
-def _gemm_afp4wfp4_reduce_kernel(
-    c_in_ptr,
-    c_out_ptr,
-    M,
-    N,
-    stride_c_in_k,
-    stride_c_in_m,
-    stride_c_in_n,
-    stride_c_out_m,
-    stride_c_out_n,
-    BLOCK_SIZE_M: tl.constexpr,
-    BLOCK_SIZE_N: tl.constexpr,
-    ACTUAL_KSPLIT: tl.constexpr,
-    MAX_KSPLIT: tl.constexpr,
-):
-
-    pid_m = tl.program_id(axis=0)
-    pid_n = tl.program_id(axis=1)
-
-    offs_m = (pid_m * BLOCK_SIZE_M + tl.arange(0, BLOCK_SIZE_M)) % M
-    offs_n = (pid_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N)) % N
-    offs_k = tl.arange(0, MAX_KSPLIT)
-    c_in_ptrs = (
-        c_in_ptr
-        + (offs_k[:, None, None] * stride_c_in_k)
-        + (offs_m[None, :, None] * stride_c_in_m)
-        + (offs_n[None, None, :] * stride_c_in_n)
-    )
-
-    if ACTUAL_KSPLIT == MAX_KSPLIT:
-        c = tl.load(c_in_ptrs)
-    else:
-        c = tl.load(c_in_ptrs, mask=offs_k[:, None, None] < ACTUAL_KSPLIT)
-    c = tl.sum(c, axis=0)
-
-    c = c.to(c_out_ptr.type.element_ty)
-
-    c_out_ptrs = (
-        c_out_ptr
-        + (offs_m[:, None] * stride_c_out_m)
-        + (offs_n[None, :] * stride_c_out_n)
-    )
-
-    tl.store(c_out_ptrs, c)
 
 
 def _get_config(
@@ -713,6 +726,7 @@ def _get_config(
     N: int,
     K: int,
     shuffle: bool = False,
+    backend: str = "triton",
 ):
     # Note: Config files use K=2*K in their naming
     K = 2 * K
@@ -723,6 +737,7 @@ def _get_config(
             N,
             K,
             bounds=(4, 8, 16, 31, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192),
+            backend=backend,
         )
     else:
-        return get_gemm_config("GEMM-AFP4WFP4", M, N, K)
+        return get_gemm_config("GEMM-AFP4WFP4", M, N, K, backend=backend)

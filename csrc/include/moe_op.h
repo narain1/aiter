@@ -2,197 +2,91 @@
 // SPDX-License-Identifier: MIT
 // Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 #include "aiter_enum.h"
-#include <torch/extension.h>
+#include "aiter_tensor.h"
+#include <optional>
+#include <string>
 
-void biased_grouped_topk(torch::Tensor& gating_output,   // [num_tokens, num_experts]
-                         torch::Tensor& correction_bias, // [num_expert]
-                         torch::Tensor& topk_weights,    // [num_tokens, topk]
-                         torch::Tensor& topk_ids,        // [num_tokens, topk]
+void biased_grouped_topk(const aiter_tensor_t& gating_output,   // [num_tokens, num_experts]
+                         const aiter_tensor_t& correction_bias, // [num_expert]
+                         const aiter_tensor_t& topk_weights,    // [num_tokens, topk]
+                         const aiter_tensor_t& topk_ids,        // [num_tokens, topk]
                          int num_expert_group,
                          int topk_group,
                          bool renormalize,
-                         const float routed_scaling_factor = 1.);
+                         const float routed_scaling_factor            = 1.,
+                         std::optional<aiter_tensor_t> num_valid_rows = std::nullopt);
 
-void grouped_topk(torch::Tensor& gating_output, // [num_tokens, num_experts]
-                  torch::Tensor& topk_weights,  // [num_tokens, topk]
-                  torch::Tensor& topk_ids,      // [num_tokens, topk]
+void grouped_topk(const aiter_tensor_t& gating_output, // [num_tokens, num_experts]
+                  const aiter_tensor_t& topk_weights,  // [num_tokens, topk]
+                  const aiter_tensor_t& topk_ids,      // [num_tokens, topk]
                   int num_expert_group,
                   int topk_grp,
                   bool need_renorm,
-                  bool is_softmax                   = true,
-                  const float routed_scaling_factor = 1.);
+                  bool is_softmax                              = true,
+                  const float routed_scaling_factor            = 1.,
+                  std::optional<aiter_tensor_t> num_valid_rows = std::nullopt);
 
-std::vector<at::Tensor> moe_fused_gate(at::Tensor& input,
-                                       at::Tensor& bias,
-                                       at::Tensor& topk_weights,
-                                       at::Tensor& topk_ids,
-                                       int64_t num_expert_group,
-                                       int64_t topk_group,
-                                       int64_t topk,
-                                       int64_t n_share_experts_fusion,
-                                       double routed_scaling_factor);
+// Whether biased_grouped_topk runs this shape and these dtypes (AiterDtype ids)
+// on topk_reg_mw_kernel, given topk_grp == num_expert_group and a row pitch
+// that is a multiple of 4. gfx1250 only. device_id < 0 asks about the current
+// device.
+bool topk_reg_mw_supports(int64_t num_experts,
+                          int64_t topk,
+                          int64_t gating_dtype,
+                          int64_t bias_dtype,
+                          int64_t device_id = -1);
 
-void moe_align_block_size(torch::Tensor topk_ids,
-                          int64_t num_experts,
-                          int64_t block_size,
-                          torch::Tensor sorted_token_ids,
-                          torch::Tensor experts_ids,
-                          torch::Tensor token_nums,
-                          torch::Tensor num_tokens_post_pad);
-
-void fmoe(torch::Tensor& out,               // [token_cnt, dim]
-          torch::Tensor& input,             // [token_cnt, dim] M,K
-          torch::Tensor& gate,              // [expert, hidden_dim, dim] N,K
-          torch::Tensor& down,              // [expert, hidden_dim, dim]
-          torch::Tensor& sorted_token_ids,  // [max_num_tokens_padded]
-          torch::Tensor& sorted_weights,    // [max_num_tokens_padded]
-          torch::Tensor& sorted_expert_ids, // [max_num_m_blocks]
-          torch::Tensor& num_valid_ids,     // [1]
-          uint32_t topk                     //
-);
-
-void fmoe_int8_g1u0(torch::Tensor& out,               // [token_cnt, dim]
-                    torch::Tensor& input,             // [token_cnt, dim] M,K
-                    torch::Tensor& gate,              // [expert, hidden_dim, dim] N,K
-                    torch::Tensor& down,              // [expert, hidden_dim, dim]
-                    torch::Tensor& sorted_token_ids,  // [max_num_tokens_padded]
-                    torch::Tensor& sorted_weights,    // [max_num_tokens_padded]
-                    torch::Tensor& sorted_expert_ids, // [max_num_m_blocks]
-                    torch::Tensor& num_valid_ids,     // [1]
-                    uint32_t topk,                    //
-                    torch::Tensor& input_scale,       // [token_cnt, 1]
-                    torch::Tensor& fc1_scale,         // [expert, 1, hidden_dim]
-                    torch::Tensor& fc2_scale,         // [expert, 1, dim]
-                    torch::Tensor& fc2_smooth_scale,  // [expert, 1, hidden_dim]
-                    ActivationType activation = ActivationType::Silu);
-
-void fmoe_g1u1(
-    torch::Tensor& out,               // [token_cnt, dim]
-    torch::Tensor& input,             // [token_cnt, dim] M,K
-    torch::Tensor& gate,              // [expert, hidden_dim*2, dim] N,K
-    torch::Tensor& down,              // [expert, hidden_dim, dim]
-    torch::Tensor& sorted_token_ids,  // [max_num_tokens_padded]
-    torch::Tensor& sorted_weights,    // [max_num_tokens_padded]
-    torch::Tensor& sorted_expert_ids, // [max_num_m_blocks]
-    torch::Tensor& num_valid_ids,     // [1]
-    uint32_t topk,                    //
-    torch::Tensor& input_scale,       // [token_cnt, 1]
-    torch::Tensor& fc1_scale,         // [expert, 1, hidden_dim]
-    torch::Tensor& fc2_scale,         // [expert, 1, dim]
-    std::string& kernel_name,
-    std::optional<torch::Tensor> fc2_smooth_scale = std::nullopt, // [expert, 1, hidden_dim]
-    ActivationType activation                     = ActivationType::Silu);
-
-void fmoe_g1u1_tkw1(
-    torch::Tensor& out,               // [token_cnt, dim]
-    torch::Tensor& input,             // [token_cnt, dim] M,K
-    torch::Tensor& gate,              // [expert, hidden_dim*2, dim] N,K
-    torch::Tensor& down,              // [expert, hidden_dim, dim]
-    torch::Tensor& sorted_token_ids,  // [max_num_tokens_padded]
-    torch::Tensor& sorted_weights,    // [max_num_tokens_padded]
-    torch::Tensor& sorted_expert_ids, // [max_num_m_blocks]
-    torch::Tensor& num_valid_ids,     // [1]
-    uint32_t topk,                    //
-    torch::Tensor& input_scale,       // [token_cnt, 1]
-    torch::Tensor& fc1_scale,         // [expert, 1, hidden_dim]
-    torch::Tensor& fc2_scale,         // [expert, 1, dim]
-    std::string& kernel_name,
-    std::optional<torch::Tensor> fc2_smooth_scale = std::nullopt, // [expert, 1, hidden_dim]
-    ActivationType activation                     = ActivationType::Silu);
-
-void fmoe_int8_g1u0_a16(torch::Tensor& out,               // [token_cnt, dim]
-                        torch::Tensor& input,             // [token_cnt, dim] M,K
-                        torch::Tensor& gate,              // [expert, inter_dim, dim] N,K
-                        torch::Tensor& down,              // [expert, dim, inter_dim]
-                        torch::Tensor& sorted_token_ids,  // [max_num_tokens_padded]
-                        torch::Tensor& sorted_weights,    // [max_num_tokens_padded]
-                        torch::Tensor& sorted_expert_ids, // [max_num_m_blocks]
-                        torch::Tensor& num_valid_ids,     // [1]
-                        uint32_t topk,                    //
-                        torch::Tensor& fc1_scale,         // [expert, 1, hidden_dim]
-                        torch::Tensor& fc2_scale,         // [expert, 1, dim]
-                        torch::Tensor& fc1_smooth_scale,  // [expert, 1, hidden_dim]
-                        torch::Tensor& fc2_smooth_scale,  // [expert, 1, hidden_dim]
-                        ActivationType activation = ActivationType::Silu);
-void fmoe_g1u1_a16(torch::Tensor& out,               // [token_cnt, dim]
-                   torch::Tensor& input,             // [token_cnt, dim] M,K
-                   torch::Tensor& gate,              // [expert, inter_dim, dim] N,K
-                   torch::Tensor& down,              // [expert, dim, inter_dim]
-                   torch::Tensor& sorted_token_ids,  // [max_num_tokens_padded]
-                   torch::Tensor& sorted_weights,    // [max_num_tokens_padded]
-                   torch::Tensor& sorted_expert_ids, // [max_num_m_blocks]
-                   torch::Tensor& num_valid_ids,     // [1]
-                   uint32_t topk,                    //
-                   torch::Tensor& fc1_scale,         // [expert, 1, hidden_dim]
-                   torch::Tensor& fc2_scale,         // [expert, 1, dim]
-                   torch::Tensor& fc1_smooth_scale,  // [expert, 1, hidden_dim]
-                   torch::Tensor& fc2_smooth_scale,  // [expert, 1, hidden_dim]
-                   ActivationType activation);
-
-void fmoe_fp8_blockscale_g1u1(
-    torch::Tensor& out,               // [token_cnt, dim]
-    torch::Tensor& input,             // [token_cnt, dim] M,K
-    torch::Tensor& gate,              // [expert, inter_dim*2, dim] N,K
-    torch::Tensor& down,              // [expert, dim, inter_dim]
-    torch::Tensor& sorted_token_ids,  // [max_num_tokens_padded]
-    torch::Tensor& sorted_weights,    // [max_num_tokens_padded]
-    torch::Tensor& sorted_expert_ids, // [max_num_m_blocks]
-    torch::Tensor& num_valid_ids,     // [1]
-    uint32_t topk,                    //
-    torch::Tensor& input_scale,       // [expert, 1, dim]
-    torch::Tensor& fc1_scale,         // [expert, 1, inter_dim]
-    torch::Tensor& fc2_scale,         // [expert, 1, dim]
-    std::string& kernel_name,
-    int fc_scale_blkn                             = 128,          // = 128,
-    int fc_scale_blkk                             = 128,          // = 128
-    std::optional<torch::Tensor> fc2_smooth_scale = std::nullopt, // [expert, 1, inter_dim]
-    ActivationType activation                     = ActivationType::Silu,
-    int block_size_M                              = 32);
-
-void moe_stage1_g1u1(
-    torch::Tensor& input,             // [token_cnt, model_dim] M,K
-    torch::Tensor& w1,                // [expert, inter_dim*2, model_dim] N,K
-    torch::Tensor& w2,                // [expert, model_dim, inter_dim]
-    torch::Tensor& sorted_token_ids,  // [max_num_tokens_padded]
-    torch::Tensor& sorted_expert_ids, // [max_num_m_blocks]
-    torch::Tensor& num_valid_ids,     // [1]
-    torch::Tensor& out,               // [token_cnt, topk, inter_dim]
-    int inter_dim,
-    std::string& kernelName,
-    int block_m,
-    int ksplit,
-    ActivationType activation,
-    QuantType quant_type,
-    std::optional<torch::Tensor> a1_scale, // [token_cnt, 1], token scale
-    std::optional<torch::Tensor> w1_scale, // [expert, 1, inter_dim], gate(up) scale
-    std::optional<torch::Tensor> sorted_weights);
-
-void topk_softmax_asm(torch::Tensor& topk_weights,         // [num_tokens, topk]
-                      torch::Tensor& topk_indices,         // [num_tokens, topk]
-                      torch::Tensor& token_expert_indices, // [num_tokens, topk]
-                      torch::Tensor& gating_output,        // [num_tokens, num_experts]
-                      bool need_renorm);
+void moe_fused_gate(const aiter_tensor_t& input,
+                    const aiter_tensor_t& bias,
+                    const aiter_tensor_t& topk_weights,
+                    const aiter_tensor_t& topk_ids,
+                    int64_t num_expert_group,
+                    int64_t topk_group,
+                    int64_t topk,
+                    int64_t n_share_experts_fusion,
+                    double routed_scaling_factor,
+                    std::optional<aiter_tensor_t> num_valid_rows = std::nullopt);
 
 namespace aiter {
 
-void topk_softmax(torch::Tensor& topk_weights,
-                  torch::Tensor& topk_indices,
-                  torch::Tensor& token_expert_indices,
-                  torch::Tensor& gating_output,
-                  bool need_renorm);
+void topk_softmax(const aiter_tensor_t& topk_weights,
+                  const aiter_tensor_t& topk_indices,
+                  const aiter_tensor_t& token_expert_indices,
+                  const aiter_tensor_t& gating_output,
+                  const aiter_tensor_t& softmax_workspace,
+                  bool need_renorm,
+                  int num_shared_experts                        = 0,
+                  const std::string& shared_expert_scoring_func = "",
+                  std::optional<aiter_tensor_t> num_valid_rows  = std::nullopt);
 
-void moe_align_block_size(torch::Tensor topk_ids,
+// Option A ("fuse-gate") SEPARATE OP: always fuse-gate. The shared-expert weight is
+// computed in-kernel as sigmoid(hidden_states @ gate_weight.T) * shared_expert_scale
+// (scale applied AFTER the sigmoid) and the shared id (shared_expert_base + s) is
+// written by the kernel. gating_output holds routed experts only. hidden_states /
+// gate_weight are REQUIRED. Physically duplicated from topk_softmax so base callers
+// carry no shared-gate LDS penalty.
+void topk_softmax_fused_shared_gate(
+    const aiter_tensor_t& topk_weights,          // [num_tokens, topk + num_shared_experts]
+    const aiter_tensor_t& topk_indices,          // [num_tokens, topk + num_shared_experts]
+    const aiter_tensor_t& token_expert_indices,  // [num_tokens, topk]  (written stride = topk)
+    const aiter_tensor_t& gating_output,         // [num_tokens, num_experts]  routed only
+    bool need_renorm,
+    int num_shared_experts,
+    const std::string& shared_expert_scoring_func,
+    const aiter_tensor_t& hidden_states,         // [num_tokens, hidden]
+    const aiter_tensor_t& gate_weight,           // [num_shared_experts, hidden]
+    float shared_expert_scale                    = 1.0f,
+    int shared_expert_base                       = -1,
+    std::optional<aiter_tensor_t> num_valid_rows = std::nullopt);
+
+void moe_align_block_size(const aiter_tensor_t& topk_ids,
                           int64_t num_experts,
                           int64_t block_size,
-                          torch::Tensor sorted_token_ids,
-                          torch::Tensor experts_ids,
-                          torch::Tensor token_nums,
-                          torch::Tensor num_tokens_post_pad);
+                          const aiter_tensor_t& sorted_token_ids,
+                          const aiter_tensor_t& experts_ids,
+                          const aiter_tensor_t& token_nums,
+                          const aiter_tensor_t& num_tokens_post_pad);
 
-void moe_sum(torch::Tensor& input, torch::Tensor& output);
-
-void topk_sigmoid(torch::Tensor topk_weights,   // [tokens, topk]
-                  torch::Tensor topk_indices,   // [tokens, topk]
-                  torch::Tensor gating_output); // [tokens, experts]
+void moe_sum(const aiter_tensor_t& input, const aiter_tensor_t& output);
 
 } // namespace aiter

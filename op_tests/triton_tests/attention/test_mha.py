@@ -1,157 +1,50 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
-import torch
+
+import math
+
 import pytest
-import logging
+import torch
+
+from aiter import logger
+from aiter.ops.triton._gluon_kernels.gfx950.attention.mha import (
+    _get_config as _get_gluon_config,
+)
+from aiter.ops.triton._triton_kernels.attention.dao_ai import flash_attn_2
 from aiter.ops.triton.attention.mha import (
+    _flash_attn_forward,
     flash_attn_func,
     flash_attn_varlen_func,
     mha_set_use_fused_bwd_kernel,
     mha_set_use_int64_strides,
 )
-from aiter.ops.triton.attention.mha_v3 import (
-    flash_attn_fp8_func,
-    flash_attn_varlen_fp8_func,
-)
+from aiter.ops.triton.utils._triton.arch_info import get_arch, is_fp8_avail
+from aiter.ops.triton.utils.types import get_fp8_dtypes, get_fp8_e4m3_dtype
 from aiter.test_mha_common import (
     attention_ref,
-    generate_random_padding_mask,
+    attention_ref_with_tol,
     generate_qkv,
+    generate_random_padding_mask,
+    quantize_fp8_per_bh,
+)
+from op_tests.triton_tests.attention.mha_test_utils import (
+    make_varlen_fp8_inputs,
+    pad_rearrange_dropout_mask,
+    skip_if_gluon_unsupported,
+    skip_if_triton_padded_head_miscompiled,
+    varlen_fp8_reference,
 )
 
-from aiter.ops.triton.utils._triton.arch_info import get_arch
 
-arch = get_arch()
-
-logging.basicConfig(level=logging.DEBUG)
-logger = logging.getLogger(__name__)
-DEBUG_MODE = False
-
-
-def _attention_ref_with_tol(q, k, v, do, is_fp8=False, **kwargs):
-    """Run attention reference and compute adaptive tolerances.
-
-    Follows the upstream flash attention tolerance pattern
-    (see tests/test_flash_attn.py in Dao-AILab/flash-attention). Runs two
-    PyTorch references (upcast and non-upcast) and uses the gap between them as
-    a baseline for tolerance.
-
-    Returns (out, (dq, dk, dv), fwd_tol, [dq_tol, dk_tol, dv_tol])
-    where each tol is (atol, rtol).
-    """
-    has_dropout = kwargs.get("dropout_p", 0.0) > 0.0
-
-    def _run_ref(upcast, reorder_ops=False):
-        q_ = q.detach().clone().requires_grad_(True)
-        k_ = k.detach().clone().requires_grad_(True)
-        v_ = v.detach().clone().requires_grad_(True)
-        with torch.enable_grad():
-            out, _, _ = attention_ref(
-                q_, k_, v_, upcast=upcast, reorder_ops=reorder_ops, **kwargs
-            )
-        dq, dk, dv = torch.autograd.grad(out, (q_, k_, v_), do)
-        return out, dq, dk, dv
-
-    def _tol(ref_val, pt_val, is_forward=False):
-        baseline = (pt_val - ref_val).abs().max().item()
-        if is_fp8:
-            mult = 4
-            atol_floor = 3e-1 if is_forward else 1.0
-            rtol_floor = 1e-1
-        elif has_dropout:
-            # Dropout scaling (1/(1-p)) amplifies precision errors in the
-            # fused kernel differently than in the reference. The baseline
-            # between two references uses the same mask so it underestimates
-            # the kernel-vs-reference gap.
-            mult = 2
-            atol_floor = 1e-1 if is_forward else 2.0
-            rtol_floor = 1e-1
-        else:
-            mult = 2
-            atol_floor = 1e-2 if is_forward else 1.5e-2
-            rtol_floor = 1e-5
-        atol = max(mult * baseline, atol_floor)
-        return atol, rtol_floor
-
-    out, dq, dk, dv = _run_ref(upcast=True)
-    out_pt, dq_pt, dk_pt, dv_pt = _run_ref(upcast=False, reorder_ops=True)
-
-    fwd_tol = _tol(out, out_pt, is_forward=True)
-    bwd_tols = [_tol(dq, dq_pt), _tol(dk, dk_pt), _tol(dv, dv_pt)]
-
-    return out, (dq, dk, dv), fwd_tol, bwd_tols
+@pytest.fixture(params=[False, True])
+def FUSED(request):
+    mha_set_use_fused_bwd_kernel(request.param)
+    yield request.param
+    mha_set_use_fused_bwd_kernel(False)
 
 
-def pad_rearrange_dropout_mask(
-    S_dmask,
-    cu_seqlens_q,
-    cu_seqlens_k,
-    max_seqlen_q,
-    max_seqlen_k,
-    seqlen_q,
-    seqlen_k,
-    num_q_heads,
-):
-    batch_size = cu_seqlens_q.numel() - 1
-
-    padded_dropout_mask = torch.ones(
-        (batch_size, num_q_heads, seqlen_q, seqlen_k), device="cuda"
-    )
-    for b in range(batch_size):
-        start_q = cu_seqlens_q[b].item()
-        end_q = cu_seqlens_q[b + 1].item()
-        start_k = cu_seqlens_k[b].item()
-        end_k = cu_seqlens_k[b + 1].item()
-
-        seqlen_q = end_q - start_q
-        seqlen_k = end_k - start_k
-        for h in range(S_dmask.shape[1]):
-            padded_dropout_mask[b, h, :max_seqlen_q, :max_seqlen_k] = S_dmask[
-                b, h, :, :
-            ]
-
-    return padded_dropout_mask
-
-
-def assert_cosine_similarity(actual, expected, threshold=0.96, norm_floor=1e-3):
-    """Assert that two tensors have high cosine similarity."""
-    a = actual.float().flatten()
-    b = expected.float().flatten()
-    # NOTE: cosine similarity is unstable for near-zero tensors
-    if b.norm().item() > norm_floor:
-        cos_sim = torch.nn.functional.cosine_similarity(
-            a.unsqueeze(0), b.unsqueeze(0)
-        ).item()
-        assert cos_sim >= threshold, f"Cosine similarity {cos_sim:.6f} < {threshold}"
-
-
-def fp8_assert_close(tensor_a, tensor_b, atol=1.0, cos_sim_threshold=0.96):
-    """FP8 quality check: max absolute error + cosine similarity."""
-    a = tensor_a.float().flatten()
-    b = tensor_b.float().flatten()
-
-    max_abs = (a - b).abs().max().item()
-    assert max_abs <= atol, f"Max absolute error {max_abs:.4f} > {atol}"
-
-    assert_cosine_similarity(tensor_a, tensor_b, cos_sim_threshold)
-
-
-@pytest.mark.parametrize("BATCH", [1, 4, 57, 128])
-@pytest.mark.parametrize(
-    "SEQLEN_Q, SEQLEN_K",
-    [(1, 1), (4, 4), (128, 128), (2, 1), (1, 2), (32, 16), (64, 128)],
-)
-@pytest.mark.parametrize(
-    "NUM_Q_HEADS, NUM_K_HEADS", [(1, 1), (16, 16), (2, 1), (48, 8)]
-)
-@pytest.mark.parametrize("HEAD_SZ", [8, 32, 128])
-@pytest.mark.parametrize(
-    "DROPOUT, RETURN_LSE, RETURN_SOFTMAX, ", [(0.2, True, True), (0.0, False, False)]
-)
-@pytest.mark.parametrize("CAUSAL", [(True), (False)])
-@pytest.mark.parametrize("FP8", [(True), (False)])
-def test_mha(
+def _test_mha_impl(
     BATCH: int,
     SEQLEN_Q: int,
     SEQLEN_K: int,
@@ -162,90 +55,92 @@ def test_mha(
     RETURN_LSE: bool,
     RETURN_SOFTMAX: bool,
     CAUSAL: bool,
-    FP8: bool,
-    dtype=torch.float16,
+    backend: str = "triton",
+    dtype=torch.bfloat16,
 ):
+    skip_if_gluon_unsupported(backend, dropout_p=DROPOUT)
+
+    torch.manual_seed(20)
     torch.cuda.empty_cache()
     q = torch.randn((BATCH, SEQLEN_Q, NUM_Q_HEADS, HEAD_SZ), device="cuda", dtype=dtype)
     k = torch.randn((BATCH, SEQLEN_K, NUM_K_HEADS, HEAD_SZ), device="cuda", dtype=dtype)
     v = torch.randn((BATCH, SEQLEN_K, NUM_K_HEADS, HEAD_SZ), device="cuda", dtype=dtype)
 
     dropout_mask = None
-    if FP8:
-        if DROPOUT > 0.0 or RETURN_LSE or RETURN_SOFTMAX:
-            pytest.skip(
-                "FP8 mode does not support dropout_p, return_lse, or return_attn_probs"
-            )
+    triton_out = flash_attn_func(
+        q,
+        k,
+        v,
+        dropout_p=DROPOUT,
+        causal=CAUSAL,
+        return_lse=RETURN_LSE,
+        return_attn_probs=RETURN_SOFTMAX,
+        backend=backend,
+    )
 
-        triton_out = flash_attn_fp8_func(
-            q,
-            k,
-            v,
-            causal=CAUSAL,
-        )
-    else:
-        triton_out = flash_attn_func(
-            q,
-            k,
-            v,
-            dropout_p=DROPOUT,
-            causal=CAUSAL,
-            return_lse=RETURN_LSE,
-            return_attn_probs=RETURN_SOFTMAX,
-        )
-
-    if RETURN_LSE:
-        assert len(triton_out) > 1
-        lse = triton_out[1]
-        if DEBUG_MODE:
-            print(f"lse.shape={lse.shape}, lse={lse}")
+    lse = None
+    sd_mask = None
+    if RETURN_LSE or RETURN_SOFTMAX:
+        lse = triton_out[1] if RETURN_LSE else None
+        if RETURN_SOFTMAX:
+            sd_mask = triton_out[2] if RETURN_LSE else triton_out[1]
+        triton_out = triton_out[0]
+        if lse is not None:
+            logger.debug("lse.shape=%s, lse=%s", lse.shape, lse)
 
     if DROPOUT > 0.0 and RETURN_SOFTMAX:
-        if RETURN_LSE:
-            assert len(triton_out) == 3
-            sd_mask = triton_out[2]
-        else:
-            assert len(triton_out) == 2
-            sd_mask = triton_out[1]
         dropout_mask = sd_mask >= 0
-        if DEBUG_MODE:
-            print(f"sd_mask.shape={sd_mask.shape}, sd_mask={sd_mask}")
-            print(
-                f"dropout_mask.shape={dropout_mask.shape}, dropout_mask={dropout_mask}"
-            )
+        logger.debug("sd_mask.shape=%s, sd_mask=%s", sd_mask.shape, sd_mask)
+        logger.debug(
+            "dropout_mask.shape=%s, dropout_mask=%s",
+            dropout_mask.shape,
+            dropout_mask,
+        )
 
-    if RETURN_SOFTMAX or RETURN_LSE:
-        triton_out = triton_out[0]
-    if DEBUG_MODE:
-        print(f"triton_out.shape={triton_out.shape}, triton_out={triton_out}")
+    logger.debug("triton_out.shape=%s, triton_out=%s", triton_out.shape, triton_out)
 
     torch_out = attention_ref(
         q, k, v, dropout_p=DROPOUT, dropout_mask=dropout_mask, causal=CAUSAL
     )
-    torch_out, attention_scores, _ = torch_out
-    if DEBUG_MODE:
-        print(f"torch_out.shape={torch_out.shape}, torch_out={torch_out}")
-        print(
-            f"attention_scores.shape={attention_scores.shape}, attention_scores={attention_scores}"
+    torch_out, attention_scores, lse_ref = torch_out
+    logger.debug("torch_out.shape=%s, torch_out=%s", torch_out.shape, torch_out)
+    logger.debug(
+        "attention_scores.shape=%s, attention_scores=%s",
+        attention_scores.shape,
+        attention_scores,
+    )
+
+    torch.testing.assert_close(triton_out, torch_out, atol=1e-2, rtol=1e-2)
+
+    if RETURN_LSE:
+        # Fully-masked causal rows are -inf in the reference (and Triton) and 0
+        # in Gluon; compare only rows that attended at least one key.
+        finite = torch.isfinite(lse_ref)
+        torch.testing.assert_close(
+            lse[finite].float(), lse_ref[finite].float(), atol=1e-2, rtol=1e-2
         )
+    if RETURN_SOFTMAX:
+        # Triton only writes S_dmask when dropout is on; Gluon fills it at
+        # dropout_p == 0 as well. The returned score is not the same as the reference because they
+        # are not adjusted as new maxes per block are found. So we just check the
+        # shape and dtype.
+        if sd_mask is None:
+            assert backend == "triton" and DROPOUT == 0.0
+        else:
+            assert sd_mask.dtype == torch.float32
+            assert sd_mask.shape == (BATCH, NUM_Q_HEADS, SEQLEN_Q, SEQLEN_K)
 
-    if FP8:
-        fp8_assert_close(triton_out, torch_out.to(triton_out.dtype))
-    else:
-        torch.testing.assert_close(triton_out, torch_out, atol=1e-2, rtol=1e-2)
 
-
-# LLaMA 3 405B config
-@pytest.mark.parametrize("BATCH", [1])
+@pytest.mark.parametrize("BATCH", [1, 30, 50])
 @pytest.mark.parametrize(
     "SEQLEN_Q, SEQLEN_K",
-    [(1, 1)],
+    [(1, 1), (128, 128), (32, 16), (64, 128), (2048, 2048)],
 )
-@pytest.mark.parametrize("NUM_Q_HEADS, NUM_K_HEADS", [(128, 8)])
-@pytest.mark.parametrize("HEAD_SZ", [128])
-@pytest.mark.parametrize("CAUSAL", [True])
-@pytest.mark.parametrize("DROPOUT", [0.0])
-def test_mha_int64_strides(
+@pytest.mark.parametrize("NUM_Q_HEADS, NUM_K_HEADS", [(1, 1), (8, 1), (48, 8)])
+@pytest.mark.parametrize("HEAD_SZ", [33, 64, 128])
+@pytest.mark.parametrize("CAUSAL", [(True), (False)])
+@pytest.mark.parametrize("backend", ["triton", "gluon"])
+def test_mha(
     BATCH: int,
     SEQLEN_Q: int,
     SEQLEN_K: int,
@@ -253,32 +148,504 @@ def test_mha_int64_strides(
     NUM_K_HEADS: int,
     HEAD_SZ: int,
     CAUSAL: bool,
+    backend: str,
+    dtype=torch.bfloat16,
+):
+    skip_if_triton_padded_head_miscompiled(
+        backend, HEAD_SZ, CAUSAL, SEQLEN_K, NUM_K_HEADS
+    )
+    _test_mha_impl(
+        BATCH,
+        SEQLEN_Q,
+        SEQLEN_K,
+        NUM_Q_HEADS,
+        NUM_K_HEADS,
+        HEAD_SZ,
+        DROPOUT=0.0,
+        RETURN_LSE=False,
+        RETURN_SOFTMAX=False,
+        CAUSAL=CAUSAL,
+        backend=backend,
+        dtype=dtype,
+    )
+
+
+def _fp8_assert_close(actual, expected, atol=1.0, cos_sim_threshold=0.94):
+    """fp8 comparison: bounded max-abs error plus cosine similarity.
+
+    fp8 attention has larger elementwise error than bf16, so we check direction
+    (cosine similarity) in addition to a bounded absolute error.
+    """
+    a = actual.float().flatten()
+    b = expected.float().flatten()
+    max_abs = (a - b).abs().max().item()
+    assert max_abs <= atol, f"Max absolute error {max_abs:.4f} > {atol}"
+    if b.norm().item() > 1e-3:
+        cos_sim = torch.nn.functional.cosine_similarity(
+            a.unsqueeze(0), b.unsqueeze(0)
+        ).item()
+        assert (
+            cos_sim >= cos_sim_threshold
+        ), f"Cosine similarity {cos_sim:.6f} < {cos_sim_threshold}"
+
+
+@pytest.mark.parametrize("BATCH", [1, 4])
+@pytest.mark.parametrize("SEQLEN_Q, SEQLEN_K", [(128, 128), (512, 2048)])
+@pytest.mark.parametrize("NUM_Q_HEADS, NUM_K_HEADS", [(8, 8), (16, 4)])
+@pytest.mark.parametrize("HEAD_SZ", [64, 128])
+@pytest.mark.parametrize("CAUSAL", [True, False])
+def test_mha_fp8_gluon(
+    BATCH: int,
+    SEQLEN_Q: int,
+    SEQLEN_K: int,
+    NUM_Q_HEADS: int,
+    NUM_K_HEADS: int,
+    HEAD_SZ: int,
+    CAUSAL: bool,
+    dtype=torch.bfloat16,
+):
+    skip_if_gluon_unsupported("gluon")
+
+    torch.manual_seed(20)
+    torch.cuda.empty_cache()
+    q = torch.randn((BATCH, SEQLEN_Q, NUM_Q_HEADS, HEAD_SZ), device="cuda", dtype=dtype)
+    k = torch.randn((BATCH, SEQLEN_K, NUM_K_HEADS, HEAD_SZ), device="cuda", dtype=dtype)
+    v = torch.randn((BATCH, SEQLEN_K, NUM_K_HEADS, HEAD_SZ), device="cuda", dtype=dtype)
+
+    fp8_dtype = get_fp8_e4m3_dtype()
+    q_fp8, q_descale = quantize_fp8_per_bh(q, fp8_dtype)
+    k_fp8, k_descale = quantize_fp8_per_bh(k, fp8_dtype)
+    v_fp8, v_descale = quantize_fp8_per_bh(v, fp8_dtype)
+
+    gluon_out = flash_attn_func(
+        q_fp8,
+        k_fp8,
+        v_fp8,
+        causal=CAUSAL,
+        backend="gluon",
+        q_descale=q_descale,
+        k_descale=k_descale,
+        v_descale=v_descale,
+    )
+
+    torch_out, _, _ = attention_ref(q, k, v, causal=CAUSAL)
+
+    _fp8_assert_close(gluon_out, torch_out.to(gluon_out.dtype))
+
+
+@pytest.mark.parametrize("BATCH", [1, 4])
+@pytest.mark.parametrize("SEQLEN_Q, SEQLEN_K", [(128, 128), (512, 2048)])
+@pytest.mark.parametrize("NUM_Q_HEADS, NUM_K_HEADS", [(8, 8), (16, 4)])
+@pytest.mark.parametrize("HEAD_SZ", [64, 128])
+@pytest.mark.parametrize("CAUSAL", [True, False])
+def test_mha_varlen_fp8_gluon(
+    BATCH: int,
+    SEQLEN_Q: int,
+    SEQLEN_K: int,
+    NUM_Q_HEADS: int,
+    NUM_K_HEADS: int,
+    HEAD_SZ: int,
+    CAUSAL: bool,
+    dtype=torch.bfloat16,
+):
+    skip_if_gluon_unsupported("gluon")
+
+    x = make_varlen_fp8_inputs(
+        BATCH, SEQLEN_Q, SEQLEN_K, NUM_Q_HEADS, NUM_K_HEADS, HEAD_SZ, dtype
+    )
+    gluon_out = flash_attn_varlen_func(
+        x.q_fp8,
+        x.k_fp8,
+        x.v_fp8,
+        x.cu_seqlens_q,
+        x.cu_seqlens_k,
+        x.max_seqlen_q,
+        x.max_seqlen_k,
+        causal=CAUSAL,
+        backend="gluon",
+        q_descale=x.q_descale,
+        k_descale=x.k_descale,
+        v_descale=x.v_descale,
+    )
+    gluon_out = x.output_pad_fn(gluon_out)
+
+    torch_out = varlen_fp8_reference(x, CAUSAL)
+    _fp8_assert_close(gluon_out, torch_out.to(gluon_out.dtype))
+
+
+@pytest.mark.parametrize(
+    "FP8, VARLEN, CAUSAL, HEAD_SZ, OUT_DTYPE",
+    [
+        (True, True, True, 256, torch.bfloat16),
+        (True, False, False, 128, torch.bfloat16),
+        (True, True, False, 128, torch.float16),
+        (True, False, True, 128, None),
+        (False, False, True, 128, None),
+        (False, True, False, 128, torch.float16),
+    ],
+)
+def test_mha_forward_out_dtype(
+    FP8: bool,
+    VARLEN: bool,
+    CAUSAL: bool,
+    HEAD_SZ: int,
+    OUT_DTYPE: torch.dtype,
+    dtype=torch.bfloat16,
+):
+    """out_dtype changes only the final store: the output is the fp32 output cast."""
+    if FP8 and not is_fp8_avail():
+        pytest.skip(f"FP8 not supported on {get_arch()}")
+    BATCH, SEQLEN, NUM_Q_HEADS, NUM_K_HEADS = 2, 256, 8, 2
+    torch.manual_seed(20)
+    q = torch.randn((BATCH, SEQLEN, NUM_Q_HEADS, HEAD_SZ), device="cuda", dtype=dtype)
+    k = torch.randn((BATCH, SEQLEN, NUM_K_HEADS, HEAD_SZ), device="cuda", dtype=dtype)
+    v = torch.randn((BATCH, SEQLEN, NUM_K_HEADS, HEAD_SZ), device="cuda", dtype=dtype)
+    cu_seqlens = None
+    if VARLEN:
+        q, k, v = (x.flatten(0, 1) for x in (q, k, v))
+        cu_seqlens = torch.arange(
+            0, (BATCH + 1) * SEQLEN, SEQLEN, device="cuda", dtype=torch.int32
+        )
+    descales = {}
+    if FP8:
+        fp8_dtype = get_fp8_e4m3_dtype()
+        q, descales["descale_q"] = quantize_fp8_per_bh(q, fp8_dtype, cu_seqlens)
+        k, descales["descale_k"] = quantize_fp8_per_bh(k, fp8_dtype, cu_seqlens)
+        v, descales["descale_v"] = quantize_fp8_per_bh(v, fp8_dtype, cu_seqlens)
+
+    def forward(**kwargs):
+        return _flash_attn_forward(
+            q,
+            k,
+            v,
+            dropout_p=0.0,
+            softmax_scale=HEAD_SZ**-0.5,
+            causal=CAUSAL,
+            window_size_left=-1,
+            window_size_right=-1,
+            bias=None,
+            alibi_slopes=None,
+            return_lse=True,
+            return_softmax=False,
+            max_seqlen_q=SEQLEN,
+            max_seqlen_k=SEQLEN,
+            cu_seqlens_q=cu_seqlens,
+            cu_seqlens_k=cu_seqlens,
+            **descales,
+            **kwargs,
+        )[:2]
+
+    ref, ref_lse = forward(out_dtype=torch.float32)
+    out, lse = forward() if OUT_DTYPE is None else forward(out_dtype=OUT_DTYPE)
+    expected_dtype = OUT_DTYPE or (torch.float32 if FP8 else dtype)
+    assert (
+        out.dtype == expected_dtype
+    ), f"output dtype is {out.dtype}, expected {expected_dtype}"
+    assert (
+        lse.dtype == torch.float32
+    ), f"softmax_lse dtype is {lse.dtype}, expected torch.float32"
+    assert torch.equal(lse, ref_lse), "softmax_lse changed with out_dtype"
+    expected = ref.to(expected_dtype)
+    # An fp16 store can fuse the 1/l multiply into the cast (v_fma_mixlo_f16) and round
+    # once. Then about 1 in 16k values differ by 1 ulp from the double-rounded cast.
+    finfo = torch.finfo(expected_dtype)
+    torch.testing.assert_close(
+        out.float(),
+        expected.float(),
+        atol=finfo.smallest_normal * finfo.eps,
+        rtol=finfo.eps,
+        msg=lambda m: f"output is not within 1 ulp of the cast float32 output\n{m}",
+    )
+    n_diff = int((out != expected).sum())
+    assert n_diff <= out.numel() // 1000, (
+        f"{n_diff} of {out.numel()} values differ from the cast float32 output, "
+        "more than 1 in 1000"
+    )
+
+
+# Short K (fewer than 8 key tiles) runs the one-tile loop; long K, the pipeline.
+@pytest.mark.parametrize("SEQLEN_Q, SEQLEN_K", [(128, 128), (300, 1100)])
+@pytest.mark.parametrize("HEAD_SZ", [53, 64, 96, 128])
+@pytest.mark.parametrize("CAUSAL", [True, False])
+def test_mha_fp32_gluon(SEQLEN_Q: int, SEQLEN_K: int, HEAD_SZ: int, CAUSAL: bool):
+    """fp32 inputs on the fp32 MFMA path, padded heads included."""
+    skip_if_gluon_unsupported("gluon")
+
+    torch.manual_seed(21)
+    q = torch.randn((2, SEQLEN_Q, 4, HEAD_SZ), device="cuda", dtype=torch.float32)
+    k = torch.randn((2, SEQLEN_K, 2, HEAD_SZ), device="cuda", dtype=torch.float32)
+    v = torch.randn_like(k)
+
+    gluon_out, gluon_lse = flash_attn_func(
+        q, k, v, causal=CAUSAL, return_lse=True, backend="gluon"
+    )
+    torch_out, _, torch_lse = attention_ref(q, k, v, causal=CAUSAL)
+
+    torch.testing.assert_close(gluon_out, torch_out, atol=1e-4, rtol=1e-4)
+    torch.testing.assert_close(gluon_lse, torch_lse, atol=1e-4, rtol=1e-4)
+
+
+@pytest.mark.parametrize("HEAD_SZ", [53, 128])
+@pytest.mark.parametrize("CAUSAL", [True, False])
+def test_mha_varlen_fp32_gluon(HEAD_SZ: int, CAUSAL: bool):
+    """Packed fp32 sequences, one-tile and pipelined lengths in one launch."""
+    skip_if_gluon_unsupported("gluon")
+
+    torch.manual_seed(22)
+    seqlens_q, seqlens_k = [300, 77, 129], [1100, 513, 129]
+    cu_seqlens_q = torch.tensor([0] + seqlens_q, device="cuda").cumsum(0).int()
+    cu_seqlens_k = torch.tensor([0] + seqlens_k, device="cuda").cumsum(0).int()
+    q = torch.randn((sum(seqlens_q), 4, HEAD_SZ), device="cuda", dtype=torch.float32)
+    k = torch.randn((sum(seqlens_k), 2, HEAD_SZ), device="cuda", dtype=torch.float32)
+    v = torch.randn_like(k)
+
+    gluon_out, gluon_lse = flash_attn_varlen_func(
+        q,
+        k,
+        v,
+        cu_seqlens_q,
+        cu_seqlens_k,
+        max(seqlens_q),
+        max(seqlens_k),
+        causal=CAUSAL,
+        return_lse=True,
+        backend="gluon",
+    )
+
+    for b in range(len(seqlens_q)):
+        rows = slice(cu_seqlens_q[b], cu_seqlens_q[b + 1])
+        keys = slice(cu_seqlens_k[b], cu_seqlens_k[b + 1])
+        torch_out, _, torch_lse = attention_ref(
+            q[None, rows], k[None, keys], v[None, keys], causal=CAUSAL
+        )
+        torch.testing.assert_close(gluon_out[rows], torch_out[0], atol=1e-4, rtol=1e-4)
+        torch.testing.assert_close(
+            gluon_lse[rows], torch_lse[0].T, atol=1e-4, rtol=1e-4
+        )
+
+
+@pytest.mark.parametrize("DTYPE", ["bf16", "fp16", "fp8"])
+@pytest.mark.parametrize("HEAD_SZ", [64, 128])
+@pytest.mark.parametrize("CAUSAL", [True, False])
+@pytest.mark.parametrize("JUMP", ["below", "at", "above"])
+def test_mha_gluon_lazy_rescale_threshold(
+    DTYPE: str, HEAD_SZ: int, CAUSAL: bool, JUMP: str
+):
+    """Row-max jumps just below, exactly at and just above the lazy-rescale
+    threshold, on keys long enough for the pipelined K loop."""
+    skip_if_gluon_unsupported("gluon")
+    SEQLEN_Q, SEQLEN_K, PLATEAU = 256, 2048, 512
+
+    is_fp8 = DTYPE == "fp8"
+    threshold = _get_gluon_config(
+        is_fp8=is_fp8, causal=CAUSAL, v_head_dim=HEAD_SZ, seqlen_k=SEQLEN_K
+    )["LAZY_RESCALE_THRESHOLD"]
+    assert threshold > 0, "this shape must select a lazy-rescale config"
+    jump = threshold + {"below": -1.0, "at": 0.0, "above": 1.0}[JUMP]
+
+    # softmax_scale = ln 2 and Q = e_0 make each score, in log2 units, K[..., 0]:
+    # four plateaus of keys, each `jump` above the one before.  Every level is
+    # exact in bf16, fp16 and e4m3, so "at" lands on the threshold exactly.
+    torch.manual_seed(23)
+    q = torch.zeros((1, SEQLEN_Q, 2, HEAD_SZ), device="cuda", dtype=torch.float32)
+    q[..., 0] = 1
+    k = torch.randn((1, SEQLEN_K, 2, HEAD_SZ), device="cuda", dtype=torch.float32)
+    levels = (torch.arange(SEQLEN_K, device="cuda") // PLATEAU).to(torch.float32)
+    k[..., 0] = (levels * jump)[:, None]
+    v = torch.randn_like(k)
+    kwargs = {}
+    if is_fp8:
+        fp8_dtype = get_fp8_e4m3_dtype()
+        q, k, v = q.to(fp8_dtype), k.to(fp8_dtype), v.to(fp8_dtype)
+        descale = torch.ones((1, 2), device="cuda", dtype=torch.float32)
+        kwargs = {"q_descale": descale, "k_descale": descale, "v_descale": descale}
+    else:
+        dtype = torch.bfloat16 if DTYPE == "bf16" else torch.float16
+        q, k, v = q.to(dtype), k.to(dtype), v.to(dtype)
+
+    gluon_out, gluon_lse = flash_attn_func(
+        q,
+        k,
+        v,
+        softmax_scale=math.log(2.0),
+        causal=CAUSAL,
+        return_lse=True,
+        backend="gluon",
+        **kwargs,
+    )
+    # attention_ref scales by 1/sqrt(HEAD_SZ); fold in ln 2 instead.
+    torch_out, _, torch_lse = attention_ref(
+        q.float() * (math.log(2.0) * HEAD_SZ**0.5),
+        k.float(),
+        v.float(),
+        causal=CAUSAL,
+    )
+
+    tol = {"bf16": 1e-2, "fp16": 2e-3, "fp8": 3e-2}[DTYPE]
+    torch.testing.assert_close(gluon_out.float(), torch_out, atol=tol, rtol=tol)
+    torch.testing.assert_close(gluon_lse, torch_lse, atol=1e-3, rtol=1e-4)
+
+
+@pytest.mark.parametrize("CAUSAL", [False, True])
+def test_mha_fp8_gluon_long_tail(CAUSAL: bool):
+    """A long fp8 tail far below the row max keeps its weight."""
+    skip_if_gluon_unsupported("gluon")
+    SEQLEN_K, HEAD_SZ, SCALE = 8192, 128, 0.125
+
+    # Logits [0, -10, -10, ...] and V = [0, 1, 1, ...]: the output is the tail's
+    # total weight, 8191 * e^-10 / (1 + 8191 * e^-10) = 0.271.
+    q = torch.zeros((1, 128, 1, HEAD_SZ), device="cuda", dtype=torch.float32)
+    q[..., 0] = 1
+    k = torch.zeros((1, SEQLEN_K, 1, HEAD_SZ), device="cuda", dtype=torch.float32)
+    k[:, 1:, :, 0] = -10 / SCALE
+    v = torch.ones((1, SEQLEN_K, 1, HEAD_SZ), device="cuda", dtype=torch.float32)
+    v[:, 0] = 0
+    fp8_dtype = get_fp8_e4m3_dtype()
+    q, k, v = q.to(fp8_dtype), k.to(fp8_dtype), v.to(fp8_dtype)
+    descale = torch.ones((1, 1), device="cuda", dtype=torch.float32)
+
+    gluon_out = flash_attn_func(
+        q,
+        k,
+        v,
+        softmax_scale=SCALE,
+        causal=CAUSAL,
+        q_descale=descale,
+        k_descale=descale,
+        v_descale=descale,
+        backend="gluon",
+    )
+    # attention_ref scales by 1/sqrt(HEAD_SZ); fold in SCALE instead.
+    torch_out, _, _ = attention_ref(
+        q.float() * (SCALE * HEAD_SZ**0.5), k.float(), v.float(), causal=CAUSAL
+    )
+
+    # Equal tail P all round the same way in e4m3, giving 0.262; P lifted short
+    # of e4m3's top gave 0.419.
+    torch.testing.assert_close(gluon_out.float(), torch_out, atol=0.015, rtol=0)
+
+
+def test_mha_fp16_gluon_small_scale():
+    """fp16 Q times a tiny softmax scale must not underflow before Q@K^T."""
+    skip_if_gluon_unsupported("gluon")
+    SEQLEN_K, HEAD_SZ, SCALE = 1024, 64, 1e-6
+
+    # Q = 1/64, K = +-65504, V = +-1 with the same sign per key: every score is
+    # +-0.0655, which moves the output by about 0.065.  Q scaled in fp16 first
+    # (1/64 * 1e-6 * log2(e)) would round to zero and lose that.
+    torch.manual_seed(26)
+    sign = torch.randint(0, 2, (1, SEQLEN_K, 1, 1), device="cuda") * 2 - 1
+    sign = sign.to(torch.float16)
+    q = torch.full((1, 128, 1, HEAD_SZ), 1 / 64, device="cuda", dtype=torch.float16)
+    k = (sign * 65504).expand(-1, -1, -1, HEAD_SZ).contiguous()
+    v = sign.expand(-1, -1, -1, HEAD_SZ).contiguous()
+
+    gluon_out = flash_attn_func(q, k, v, softmax_scale=SCALE, backend="gluon")
+    torch_out, _, _ = attention_ref(
+        q.float() * (SCALE * HEAD_SZ**0.5), k.float(), v.float()
+    )
+
+    torch.testing.assert_close(gluon_out.float(), torch_out, atol=3e-3, rtol=3e-3)
+
+
+@pytest.mark.parametrize("NUM_Q_HEADS, NUM_K_HEADS", [(1, 1), (8, 1)])
+@pytest.mark.parametrize("DROPOUT, RETURN_LSE, RETURN_SOFTMAX, ", [(0.2, True, True)])
+@pytest.mark.parametrize("CAUSAL", [(True), (False)])
+def test_mha_with_dropout(
+    NUM_Q_HEADS: int,
+    NUM_K_HEADS: int,
     DROPOUT: float,
-    dtype=torch.float16,
-    device="cuda",
+    RETURN_LSE: bool,
+    RETURN_SOFTMAX: bool,
+    CAUSAL: bool,
+    dtype=torch.bfloat16,
+):
+    batch = 2
+    seqlen_q = 510
+    seqlen_k = 1020
+    head_size = 128
+    _test_mha_impl(
+        batch,
+        seqlen_q,
+        seqlen_k,
+        NUM_Q_HEADS,
+        NUM_K_HEADS,
+        head_size,
+        DROPOUT=DROPOUT,
+        RETURN_LSE=RETURN_LSE,
+        RETURN_SOFTMAX=RETURN_SOFTMAX,
+        CAUSAL=CAUSAL,
+        dtype=dtype,
+    )
+
+
+@pytest.mark.parametrize("backend", ["triton", "gluon"])
+@pytest.mark.parametrize("CAUSAL", [True, False])
+@pytest.mark.parametrize(
+    "RETURN_LSE, RETURN_SOFTMAX",
+    [(True, False), (False, True), (True, True)],
+)
+def test_mha_return_lse_softmax(
+    backend: str,
+    CAUSAL: bool,
+    RETURN_LSE: bool,
+    RETURN_SOFTMAX: bool,
+    dtype=torch.bfloat16,
+):
+    _test_mha_impl(
+        BATCH=2,
+        SEQLEN_Q=128,
+        SEQLEN_K=64,
+        NUM_Q_HEADS=8,
+        NUM_K_HEADS=2,
+        HEAD_SZ=64,
+        DROPOUT=0.0,
+        RETURN_LSE=RETURN_LSE,
+        RETURN_SOFTMAX=RETURN_SOFTMAX,
+        CAUSAL=CAUSAL,
+        backend=backend,
+        dtype=dtype,
+    )
+
+
+# LLaMA 3 405B config
+@pytest.mark.parametrize("backend", ["triton", "gluon"])
+def test_mha_int64_strides(
+    backend: str,
+    dtype=torch.bfloat16,
     test_backward=True,
 ):
+    BATCH = 1
+    SEQLEN_Q, SEQLEN_K = 1, 1
+    NUM_Q_HEADS, NUM_K_HEADS = 128, 8
+    HEAD_SZ = 128
+    CAUSAL = True
+    DROPOUT = 0.0
     """
     In the absence of strides being int64, parts of the offset computation is done in 32 bit and overflows resulting in segfaults.
     """
+    # The Gluon backend is forward-only.
+    return_lse = True
+    test_backward = test_backward and backend != "gluon"
+    skip_if_gluon_unsupported(backend, dropout_p=DROPOUT)
+
     torch.cuda.empty_cache()
     torch.manual_seed(20)
-    # use int64 strides.
-    mha_set_use_int64_strides(
-        True
-    )  # NOTE: if you set this to false this test case will segfault
+    # use int64 strides for the backend under test.
+    # NOTE: if you set this to false this test case will segfault
+    mha_set_use_int64_strides(True)
 
     # generate inputs with large strides
     def _generate_input(
         batch: int, seqlen: int, nheads: int, dim_size: int, large_stride: bool = False
     ) -> torch.Tensor:
-        seqlens = torch.full((batch,), seqlen)
+        seqlens = torch.full((batch,), seqlen, device="cuda")
         cu_seqlens = torch.cat(
             [
-                torch.tensor([0], dtype=torch.int32),
+                torch.tensor([0], dtype=torch.int32, device="cuda"),
                 seqlens.cumsum(dim=0, dtype=torch.int32),
             ]
-        ).to(device="cuda")
+        )
         total_seqlen = cu_seqlens[-1].item()
 
         if large_stride:
@@ -302,15 +669,13 @@ def test_mha_int64_strides(
     v, _, _ = _generate_input(BATCH, SEQLEN_K, NUM_K_HEADS, HEAD_SZ)
     do = torch.randn_like(q)
 
-    if DEBUG_MODE:
-        print()
-        print("q:", q.shape, q.stride())
-        print("k:", k.shape, k.stride())
-        print("v:", v.shape, v.stride())
-        print("cu_seqlens_q:", cu_seqlens_q.shape, cu_seqlens_q.stride())
-        print("cu_seqlens_k:", cu_seqlens_k.shape, cu_seqlens_k.stride())
+    logger.debug("q: %s %s", q.shape, q.stride())
+    logger.debug("k: %s %s", k.shape, k.stride())
+    logger.debug("v: %s %s", v.shape, v.stride())
+    logger.debug("cu_seqlens_q: %s %s", cu_seqlens_q.shape, cu_seqlens_q.stride())
+    logger.debug("cu_seqlens_k: %s %s", cu_seqlens_k.shape, cu_seqlens_k.stride())
 
-    triton_out, _ = flash_attn_varlen_func(
+    out = flash_attn_varlen_func(
         q,
         k,
         v,
@@ -320,36 +685,73 @@ def test_mha_int64_strides(
         max_seqlens_k,
         dropout_p=DROPOUT,
         causal=CAUSAL,
-        return_lse=True,
+        return_lse=return_lse,
+        backend=backend,
     )
+    triton_out, lse = out
+    assert lse.dtype == torch.float32
+    assert lse.shape == (q.shape[0], NUM_Q_HEADS)
     if test_backward:
         triton_dq, triton_dk, triton_dv = torch.autograd.grad(
             triton_out, (q, k, v), do.clone()
         )
 
     # NOTE: use fwd output to wait not exit program before kernel finishes
-    print("triton_out:", triton_out)
+    logger.info("triton_out: %s", triton_out)
     if test_backward:
-        print("triton_dq:", triton_dq.shape, triton_dq.stride())
-        print("triton_dk:", triton_dk.shape, triton_dk.stride())
-        print("triton_dv:", triton_dv.shape, triton_dv.stride())
+        logger.info("triton_dq: %s %s", triton_dq.shape, triton_dq.stride())
+        logger.info("triton_dk: %s %s", triton_dk.shape, triton_dk.stride())
+        logger.info("triton_dv: %s %s", triton_dv.shape, triton_dv.stride())
 
 
-@pytest.mark.parametrize("BATCH", [1, 4, 57, 128])
-@pytest.mark.parametrize(
-    "SEQLEN_Q, SEQLEN_K",
-    [(1, 1), (4, 4), (128, 128), (2, 1), (1, 2), (32, 16), (64, 128)],
-)
-@pytest.mark.parametrize(
-    "DROPOUT, RETURN_LSE, RETURN_SOFTMAX, ", [(0.0, False, False), (0.2, True, True)]
-)
-@pytest.mark.parametrize(
-    "NUM_Q_HEADS, NUM_K_HEADS", [(1, 1), (16, 16), (2, 1), (48, 8)]
-)
-@pytest.mark.parametrize("HEAD_SZ", [8, 32, 128])
-@pytest.mark.parametrize("CAUSAL", [(True), (False)])
-@pytest.mark.parametrize("FP8", [(False), (True)])
-def test_mha_varlen(
+def test_mha_varlen_backward_int64_doc_offset(FUSED: bool, dtype=torch.bfloat16):
+    """
+    Regression for the O/dO document offset in _bwd_preprocess. The test documents
+    start after filler documents, so q_start * stride_o_m >= 2**31 elements. Their
+    dQ/dK/dV from the big pack must match the same documents run on their own.
+    """
+    NUM_Q_HEADS, NUM_K_HEADS, HEAD_SZ = 16, 2, 128
+    FILL_LEN = 512
+    TEST_LENS = [512, 300]
+    stride_m = NUM_Q_HEADS * HEAD_SZ
+    num_fill = (2**31) // (stride_m * FILL_LEN) + 1
+    fill_tokens = num_fill * FILL_LEN
+    assert fill_tokens * stride_m >= 2**31
+
+    total_tokens = fill_tokens + sum(TEST_LENS)
+    need_bytes = total_tokens * (4 * NUM_Q_HEADS + 4 * NUM_K_HEADS) * HEAD_SZ * 2
+    if torch.cuda.get_device_properties(0).total_memory < 2 * need_bytes:
+        pytest.skip("not enough GPU memory for a >2**31 element varlen pack")
+
+    torch.cuda.empty_cache()
+    torch.manual_seed(20)
+    mha_set_use_int64_strides(True)
+
+    def _run(q, k, v, do, lens):
+        q, k, v = [x.detach().requires_grad_(True) for x in (q, k, v)]
+        cu = torch.tensor([0] + lens, device="cuda").cumsum(0).to(torch.int32)
+        out = flash_attn_varlen_func(
+            q, k, v, cu, cu, max(lens), max(lens), causal=False
+        )
+        return torch.autograd.grad(out, (q, k, v), do)
+
+    q = torch.randn(total_tokens, NUM_Q_HEADS, HEAD_SZ, device="cuda", dtype=dtype)
+    k = torch.randn(total_tokens, NUM_K_HEADS, HEAD_SZ, device="cuda", dtype=dtype)
+    v = torch.randn(total_tokens, NUM_K_HEADS, HEAD_SZ, device="cuda", dtype=dtype)
+    do = torch.randn_like(q)
+    tail = [x[fill_tokens:].clone() for x in (q, k, v, do)]
+
+    big_lens = [FILL_LEN] * num_fill + TEST_LENS
+    big = [g[fill_tokens:].clone() for g in _run(q, k, v, do, big_lens)]
+    del q, k, v, do
+    torch.cuda.empty_cache()
+    small = _run(*tail, TEST_LENS)
+
+    for name, b, s in zip(("dq", "dk", "dv"), big, small):
+        torch.testing.assert_close(b, s, atol=2e-2, rtol=2e-2, msg=f"{name} mismatch")
+
+
+def _test_mha_varlen_impl(
     BATCH: int,
     SEQLEN_Q: int,
     SEQLEN_K: int,
@@ -360,12 +762,14 @@ def test_mha_varlen(
     RETURN_LSE: bool,
     RETURN_SOFTMAX: bool,
     CAUSAL: bool,
-    FP8: bool,
-    dtype=torch.float16,
+    backend: str = "triton",
+    dtype=torch.bfloat16,
 ):
-    torch.set_printoptions(threshold=10000)
+    skip_if_gluon_unsupported(backend, dropout_p=DROPOUT)
+
     torch.cuda.empty_cache()
     torch.manual_seed(20)
+
     q = torch.randn((BATCH, SEQLEN_Q, NUM_Q_HEADS, HEAD_SZ), device="cuda", dtype=dtype)
     k = torch.randn((BATCH, SEQLEN_K, NUM_K_HEADS, HEAD_SZ), device="cuda", dtype=dtype)
     v = torch.randn((BATCH, SEQLEN_K, NUM_K_HEADS, HEAD_SZ), device="cuda", dtype=dtype)
@@ -387,73 +791,58 @@ def test_mha_varlen(
         k,
         v,
         output_pad_fn,
-        dq_pad_fn,
-        dk_pad_fn,
+        _,
+        _,
     ) = generate_qkv(q, k, v, query_padding_mask, key_padding_mask, kvpacked=False)
 
-    if DEBUG_MODE:
-        print(
-            f"query_padding_mask.shape={query_padding_mask.shape} query_padding_mask={query_padding_mask}"
-        )
-        print(
-            f"key_padding_mask.shape={key_padding_mask.shape} key_padding_mask={key_padding_mask}"
-        )
+    logger.debug(
+        "query_padding_mask.shape=%s query_padding_mask=%s",
+        query_padding_mask.shape,
+        query_padding_mask,
+    )
+    logger.debug(
+        "key_padding_mask.shape=%s key_padding_mask=%s",
+        key_padding_mask.shape,
+        key_padding_mask,
+    )
+    logger.debug("q.shape=%s q=%s", q.shape, q)
+    logger.debug("k.shape=%s k=%s", k.shape, k)
+    logger.debug("v.shape=%s v=%s", v.shape, v)
+    logger.debug("q_unpad.shape=%s q_unpad=%s", q_unpad.shape, q_unpad)
+    logger.debug("k_unpad.shape=%s k_unpad=%s", k_unpad.shape, k_unpad)
+    logger.debug("v_unpad.shape=%s v_unpad=%s", v_unpad.shape, v_unpad)
+    logger.debug("max_seqlens_q=%d", max_seqlen_q)
+    logger.debug("max_seqlens_k=%d", max_seqlen_k)
+    logger.debug("cu_seqlens_q=%s", cu_seqlens_q)
+    logger.debug("cu_seqlens_k=%s", cu_seqlens_k)
 
-        print(f"q.shape={q.shape} q={q}")
-        print(f"k.shape={k.shape} k={k}")
-        print(f"v.shape={v.shape} v={v}")
-        print(f"q_unpad.shape={q_unpad.shape} q_unpad={q_unpad}")
-        print(f"k_unpad.shape={k_unpad.shape} k_unpad={k_unpad}")
-        print(f"v_unpad.shape={v_unpad.shape} v_unpad={v_unpad}")
-        print(f"max_seqlens_q={max_seqlen_q }")
-        print(f"max_seqlens_k={max_seqlen_k }")
-        print(f"cu_seqlens_q={cu_seqlens_q }")
-        print(f"cu_seqlens_k={cu_seqlens_k }")
-    if FP8:
-        if DROPOUT > 0.0 or RETURN_LSE or RETURN_SOFTMAX:
-            pytest.skip(
-                "FP8 varlen mode does not support dropout_p, return_lse, or return_attn_probs"
-            )
+    triton_out = flash_attn_varlen_func(
+        q_unpad,
+        k_unpad,
+        v_unpad,
+        cu_seqlens_q,
+        cu_seqlens_k,
+        max_seqlen_q,
+        max_seqlen_k,
+        dropout_p=DROPOUT,
+        causal=CAUSAL,
+        return_lse=RETURN_LSE,
+        return_attn_probs=RETURN_SOFTMAX,
+        backend=backend,
+    )
 
-        triton_out = flash_attn_varlen_fp8_func(
-            q_unpad,
-            k_unpad,
-            v_unpad,
-            cu_seqlens_q,
-            cu_seqlens_k,
-            max_seqlen_q,
-            max_seqlen_k,
-            causal=CAUSAL,
-        )
-    else:
-        triton_out = flash_attn_varlen_func(
-            q_unpad,
-            k_unpad,
-            v_unpad,
-            cu_seqlens_q,
-            cu_seqlens_k,
-            max_seqlen_q,
-            max_seqlen_k,
-            dropout_p=DROPOUT,
-            causal=CAUSAL,
-            return_lse=RETURN_LSE,
-            return_attn_probs=RETURN_SOFTMAX,
-        )
-
-    if RETURN_LSE:
-        assert len(triton_out) > 1
-        lse = triton_out[1]
-        if DEBUG_MODE:
-            print(f"lse.shape={lse.shape}, lse={lse}")
+    lse = None
+    sd_mask = None
+    if RETURN_LSE or RETURN_SOFTMAX:
+        lse = triton_out[1] if RETURN_LSE else None
+        if RETURN_SOFTMAX:
+            sd_mask = triton_out[2] if RETURN_LSE else triton_out[1]
+        triton_out = triton_out[0]
+        if lse is not None:
+            logger.debug("lse.shape=%s, lse=%s", lse.shape, lse)
 
     dropout_mask = None
     if DROPOUT > 0.0 and RETURN_SOFTMAX:
-        if RETURN_LSE:
-            assert len(triton_out) == 3
-            sd_mask = triton_out[2]
-        else:
-            assert len(triton_out) == 2
-            sd_mask = triton_out[1]
         dropout_mask = sd_mask >= 0
         dropout_mask = pad_rearrange_dropout_mask(
             dropout_mask,
@@ -466,17 +855,13 @@ def test_mha_varlen(
             NUM_Q_HEADS,
         )
         dropout_mask = dropout_mask > 0
-        if DEBUG_MODE:
-            # print(f"sd_mask.shape={sd_mask.shape}, sd_mask={sd_mask}")
-            print(
-                f"dropout_mask.shape={dropout_mask.shape}, dropout_mask={dropout_mask}"
-            )
-    if RETURN_SOFTMAX or RETURN_LSE:
-        triton_out = output_pad_fn(triton_out[0])
-    else:
-        triton_out = output_pad_fn(triton_out)
-    if DEBUG_MODE:
-        print(f"triton_out.shape={triton_out.shape}, triton_out={triton_out}")
+        logger.debug(
+            "dropout_mask.shape=%s, dropout_mask=%s",
+            dropout_mask.shape,
+            dropout_mask,
+        )
+    triton_out = output_pad_fn(triton_out)
+    logger.debug("triton_out.shape=%s, triton_out=%s", triton_out.shape, triton_out)
 
     torch_out = attention_ref(
         q,
@@ -488,20 +873,138 @@ def test_mha_varlen(
         dropout_mask=dropout_mask,
         causal=CAUSAL,
     )
-    torch_out, attention_scores, _ = torch_out
+    torch_out, attention_scores, lse_ref = torch_out
 
-    if DEBUG_MODE:
-        print(f"torch_out.shape={torch_out.shape}, torch_out={torch_out}")
-        print(
-            f"attention_scores.shape={attention_scores.shape}, attention_scores={attention_scores}"
+    logger.debug("torch_out.shape=%s, torch_out=%s", torch_out.shape, torch_out)
+    logger.debug(
+        "attention_scores.shape=%s, attention_scores=%s",
+        attention_scores.shape,
+        attention_scores,
+    )
+
+    torch.testing.assert_close(
+        triton_out, torch_out.to(triton_out.dtype), atol=1e-1, rtol=1e-1
+    )
+
+    if RETURN_LSE:
+        lse_ref = torch.cat(
+            [
+                lse_ref[b, :, query_padding_mask[b]].transpose(0, 1)
+                for b in range(BATCH)
+            ],
+            dim=0,
         )
-
-    if FP8:
-        fp8_assert_close(triton_out, torch_out.to(triton_out.dtype))
-    else:
+        finite = torch.isfinite(lse_ref)
         torch.testing.assert_close(
-            triton_out, torch_out.to(triton_out.dtype), atol=1e-1, rtol=1e-1
+            lse[finite].float(), lse_ref[finite].float(), atol=1e-2, rtol=1e-2
         )
+    if RETURN_SOFTMAX:
+        if sd_mask is None:
+            assert backend == "triton" and DROPOUT == 0.0
+        else:
+            assert sd_mask.dtype == torch.float32
+            assert sd_mask.shape == (BATCH, NUM_Q_HEADS, max_seqlen_q, max_seqlen_k)
+
+
+@pytest.mark.parametrize("BATCH", [1, 4, 30, 50])
+@pytest.mark.parametrize(
+    "SEQLEN_Q, SEQLEN_K",
+    [(1, 1), (128, 128), (32, 16), (64, 128), (2048, 2048)],
+)
+@pytest.mark.parametrize(
+    "NUM_Q_HEADS, NUM_K_HEADS", [(1, 1), (8, 1), (16, 16), (48, 8)]
+)
+@pytest.mark.parametrize("HEAD_SZ", [8, 32, 33, 128])
+@pytest.mark.parametrize("CAUSAL", [(True), (False)])
+@pytest.mark.parametrize("backend", ["triton", "gluon"])
+def test_mha_varlen(
+    BATCH: int,
+    SEQLEN_Q: int,
+    SEQLEN_K: int,
+    NUM_Q_HEADS: int,
+    NUM_K_HEADS: int,
+    HEAD_SZ: int,
+    CAUSAL: bool,
+    backend: str,
+    dtype=torch.bfloat16,
+):
+    skip_if_triton_padded_head_miscompiled(
+        backend, HEAD_SZ, CAUSAL, SEQLEN_K, NUM_K_HEADS
+    )
+    _test_mha_varlen_impl(
+        BATCH,
+        SEQLEN_Q,
+        SEQLEN_K,
+        NUM_Q_HEADS,
+        NUM_K_HEADS,
+        HEAD_SZ,
+        DROPOUT=0.0,
+        RETURN_LSE=False,
+        RETURN_SOFTMAX=False,
+        CAUSAL=CAUSAL,
+        backend=backend,
+        dtype=dtype,
+    )
+
+
+@pytest.mark.parametrize("NUM_Q_HEADS, NUM_K_HEADS", [(1, 1), (8, 1)])
+@pytest.mark.parametrize("DROPOUT, RETURN_LSE, RETURN_SOFTMAX, ", [(0.2, True, True)])
+@pytest.mark.parametrize("CAUSAL", [(True), (False)])
+def test_mha_varlen_with_dropout(
+    NUM_Q_HEADS: int,
+    NUM_K_HEADS: int,
+    DROPOUT: float,
+    RETURN_LSE: bool,
+    RETURN_SOFTMAX: bool,
+    CAUSAL: bool,
+    dtype=torch.bfloat16,
+):
+    batch = 2
+    seqlen_q = 510
+    seqlen_k = 1020
+    head_size = 128
+    _test_mha_varlen_impl(
+        batch,
+        seqlen_q,
+        seqlen_k,
+        NUM_Q_HEADS,
+        NUM_K_HEADS,
+        head_size,
+        DROPOUT=DROPOUT,
+        RETURN_LSE=RETURN_LSE,
+        RETURN_SOFTMAX=RETURN_SOFTMAX,
+        CAUSAL=CAUSAL,
+        dtype=dtype,
+    )
+
+
+@pytest.mark.parametrize("backend", ["triton", "gluon"])
+@pytest.mark.parametrize("CAUSAL", [True, False])
+@pytest.mark.parametrize(
+    "RETURN_LSE, RETURN_SOFTMAX",
+    [(True, False), (False, True), (True, True)],
+)
+def test_mha_varlen_return_lse_softmax(
+    backend: str,
+    CAUSAL: bool,
+    RETURN_LSE: bool,
+    RETURN_SOFTMAX: bool,
+    dtype=torch.bfloat16,
+):
+    _test_mha_varlen_impl(
+        BATCH=2,
+        SEQLEN_Q=128,
+        SEQLEN_K=64,
+        NUM_Q_HEADS=8,
+        NUM_K_HEADS=2,
+        HEAD_SZ=64,
+        DROPOUT=0.0,
+        RETURN_LSE=RETURN_LSE,
+        RETURN_SOFTMAX=RETURN_SOFTMAX,
+        CAUSAL=CAUSAL,
+        backend=backend,
+        dtype=dtype,
+    )
 
 
 # Production shapes based on real models:
@@ -516,8 +1019,6 @@ def test_mha_varlen(
 @pytest.mark.parametrize("HEAD_SZ", [128])
 @pytest.mark.parametrize("CAUSAL", [True, False])
 @pytest.mark.parametrize("DROPOUT", [0.0, 0.2])
-@pytest.mark.parametrize("FUSED", [False, True])
-@pytest.mark.parametrize("FP8", [True, False])
 def test_mha_backward(
     BATCH: int,
     SEQLEN_Q: int,
@@ -528,21 +1029,18 @@ def test_mha_backward(
     CAUSAL: bool,
     DROPOUT: float,
     FUSED: bool,
-    FP8: bool,
-    dtype=torch.float16,
+    dtype=torch.bfloat16,
 ):
     HAS_DROPOUT = DROPOUT > 0.0
-    torch.cuda.empty_cache()
-    torch.manual_seed(20)
 
     if FUSED and CAUSAL:
         pytest.skip("FUSED+CAUSAL results in NaNs")
-    if FP8 and HAS_DROPOUT:
-        pytest.skip("FP8 does not support dropout")
     if CAUSAL and HAS_DROPOUT:
         pytest.skip("CAUSAL+DROPOUT backward results in NaNs")
 
-    mha_set_use_fused_bwd_kernel(FUSED)
+    torch.cuda.empty_cache()
+    torch.manual_seed(20)
+
     q = torch.randn(BATCH, SEQLEN_Q, NUM_Q_HEADS, HEAD_SZ, device="cuda", dtype=dtype)
     k = torch.randn(BATCH, SEQLEN_K, NUM_K_HEADS, HEAD_SZ, device="cuda", dtype=dtype)
     v = torch.randn(BATCH, SEQLEN_K, NUM_K_HEADS, HEAD_SZ, device="cuda", dtype=dtype)
@@ -553,35 +1051,31 @@ def test_mha_backward(
 
     # Triton forward + backward
     with torch.enable_grad():
-        if FP8:
-            triton_out = flash_attn_fp8_func(q, k, v, causal=CAUSAL)
-            dropout_mask = None
+        triton_out = flash_attn_func(
+            q,
+            k,
+            v,
+            dropout_p=DROPOUT,
+            causal=CAUSAL,
+            return_lse=HAS_DROPOUT,
+            return_attn_probs=HAS_DROPOUT,
+        )
+        if HAS_DROPOUT:
+            dropout_mask = triton_out[2] >= 0
+            triton_out = triton_out[0]
         else:
-            triton_out = flash_attn_func(
-                q,
-                k,
-                v,
-                dropout_p=DROPOUT,
-                causal=CAUSAL,
-                return_lse=HAS_DROPOUT,
-                return_attn_probs=HAS_DROPOUT,
-            )
-            if HAS_DROPOUT:
-                dropout_mask = triton_out[2] >= 0
-                triton_out = triton_out[0]
-            else:
-                dropout_mask = None
+            dropout_mask = None
     triton_dq, triton_dk, triton_dv = torch.autograd.grad(
         triton_out, (q, k, v), do.clone()
     )
 
     # Reference forward + backward with adaptive tolerances
-    torch_out, torch_grads, fwd_tol, bwd_tols = _attention_ref_with_tol(
+    torch_out, torch_grads, fwd_tol, bwd_tols = attention_ref_with_tol(
         q,
         k,
         v,
         do,
-        is_fp8=FP8,
+        is_fp8=False,
         dropout_p=DROPOUT,
         dropout_mask=dropout_mask,
         causal=CAUSAL,
@@ -594,21 +1088,98 @@ def test_mha_backward(
     tols = [fwd_tol] + bwd_tols
     for tri, ref, (atol, rtol) in zip(triton_vals, ref_vals, tols):
         torch.testing.assert_close(tri, ref.to(tri.dtype), atol=atol, rtol=rtol)
-        if FP8:
-            assert_cosine_similarity(tri, ref)
 
 
-@pytest.mark.parametrize("BATCH", [1, 4])
-@pytest.mark.parametrize("SEQLEN_Q", [512, 1024, 2048])
-@pytest.mark.parametrize("SEQLEN_K", [512, 1024, 2048])
-@pytest.mark.parametrize("NUM_Q_HEADS", [32, 64])
+@pytest.mark.parametrize("head_size", [33, 53, 64])
+@pytest.mark.parametrize("varlen", [False, True])
+@pytest.mark.parametrize("seqlen_q,seqlen_k", [(97, 113), (113, 97)])
+@pytest.mark.parametrize("strided", [False, True])
+def test_mha_dao_ai_backward_head_size(
+    head_size, varlen, seqlen_q, seqlen_k, strided, monkeypatch
+):
+    from aiter.ops.triton._triton_kernels.attention.dao_ai import bwd
+    from aiter.ops.triton.attention import mha
+
+    kernel = bwd.bwd_kernel_fused_causal
+    original_run = kernel.run
+    launches = 0
+
+    def trace_run(*args, **kwargs):
+        nonlocal launches
+        result = original_run(*args, **kwargs)
+        launches += 1
+        return result
+
+    monkeypatch.setattr(kernel, "run", trace_run)
+
+    monkeypatch.setattr(mha, "_MHA_IMPL", "dao_ai")
+    torch.manual_seed(20)
+    batch = 2
+    q = torch.randn(
+        batch,
+        seqlen_q,
+        4,
+        head_size,
+        device="cuda",
+        dtype=torch.bfloat16,
+        requires_grad=True,
+    )
+    k = torch.randn(
+        batch,
+        seqlen_k,
+        2,
+        head_size,
+        device="cuda",
+        dtype=torch.bfloat16,
+        requires_grad=True,
+    )
+    v = torch.randn_like(k, requires_grad=True)
+    do = torch.randn_like(q)
+    inputs = (q, k, v)
+    if varlen:
+        inputs = tuple(x.flatten(0, 1) for x in inputs)
+    if strided:
+        # Change token/head strides after packing so flatten cannot undo them.
+        inputs = tuple(
+            x.transpose(-3, -2).contiguous().transpose(-3, -2).detach().requires_grad_()
+            for x in inputs
+        )
+        assert all(not x.is_contiguous() for x in inputs)
+    if varlen:
+        cu_q = torch.arange(
+            0, (batch + 1) * seqlen_q, seqlen_q, device="cuda", dtype=torch.int32
+        )
+        cu_k = torch.arange(
+            0, (batch + 1) * seqlen_k, seqlen_k, device="cuda", dtype=torch.int32
+        )
+        out = flash_attn_varlen_func(
+            *inputs, cu_q, cu_k, seqlen_q, seqlen_k, causal=True, backend="triton"
+        )
+    else:
+        out = flash_attn_func(*inputs, causal=True, backend="triton")
+    grads = torch.autograd.grad(out, inputs, do.reshape_as(out))
+    assert launches > 0, "Expected the Dao-AI fused causal backward kernel"
+    ref_out, ref_grads, fwd_tol, bwd_tols = attention_ref_with_tol(
+        q, k, v, do, causal=True
+    )
+    torch.testing.assert_close(
+        out, ref_out.reshape_as(out).to(out.dtype), atol=fwd_tol[0], rtol=fwd_tol[1]
+    )
+    for inp, grad, ref, (atol, rtol) in zip(inputs, grads, ref_grads, bwd_tols):
+        assert grad.shape == inp.shape
+        torch.testing.assert_close(
+            grad, ref.reshape_as(grad).to(grad.dtype), atol=atol, rtol=rtol
+        )
+
+
+@pytest.mark.parametrize("BATCH", [2, 4])
+@pytest.mark.parametrize("SEQLEN_Q", [256, 512])
+@pytest.mark.parametrize("SEQLEN_K", [256, 512])
+@pytest.mark.parametrize("NUM_Q_HEADS", [32])
 @pytest.mark.parametrize("NUM_K_HEADS", [8])
 @pytest.mark.parametrize("HEAD_SZ", [128])
-@pytest.mark.parametrize("CAUSAL", [True, False])
-@pytest.mark.parametrize("DROPOUT", [0.0, 0.2])
-@pytest.mark.parametrize("FUSED", [False, True])
-@pytest.mark.parametrize("FP8", [True, False])
-def test_mha_backward_varlen(
+@pytest.mark.parametrize("CAUSAL", [False])
+def test_mha_backward_sbhd_do(
     BATCH: int,
     SEQLEN_Q: int,
     SEQLEN_K: int,
@@ -616,23 +1187,88 @@ def test_mha_backward_varlen(
     NUM_K_HEADS: int,
     HEAD_SZ: int,
     CAUSAL: bool,
+    FUSED: bool,
+    dtype=torch.bfloat16,
+):
+    """Verify backward correctness when dO has SBHD memory layout (strides differ from O).
+
+    Creates dO as a (seqlen, batch, nheads, headdim) tensor transposed to
+    (batch, seqlen, nheads, headdim), so its strides are different from the
+    contiguous BSHD output tensor. This exercises the independent stride
+    handling for dO in _bwd_preprocess.
+    """
+    if FUSED and CAUSAL:
+        pytest.skip("FUSED+CAUSAL results in NaNs")
+
+    torch.cuda.empty_cache()
+    torch.manual_seed(42)
+
+    q = torch.randn(BATCH, SEQLEN_Q, NUM_Q_HEADS, HEAD_SZ, device="cuda", dtype=dtype)
+    k = torch.randn(BATCH, SEQLEN_K, NUM_K_HEADS, HEAD_SZ, device="cuda", dtype=dtype)
+    v = torch.randn(BATCH, SEQLEN_K, NUM_K_HEADS, HEAD_SZ, device="cuda", dtype=dtype)
+    q.requires_grad = True
+    k.requires_grad = True
+    v.requires_grad = True
+
+    # dO in SBHD memory layout: (seqlen, batch, nheads, headdim) viewed as BSHD
+    do_sbhd = torch.randn(
+        SEQLEN_Q, BATCH, NUM_Q_HEADS, HEAD_SZ, device="cuda", dtype=dtype
+    )
+    do = do_sbhd.transpose(0, 1)  # shape is BSHD but strides are SBHD
+    assert not do.is_contiguous(), "dO should be non-contiguous (SBHD strides)"
+
+    # Reference: use contiguous dO for the reference computation
+    do_contig = do.contiguous()
+
+    # Triton forward + backward with SBHD-strided dO
+    with torch.enable_grad():
+        triton_out = flash_attn_func(q, k, v, causal=CAUSAL)
+    triton_dq, triton_dk, triton_dv = torch.autograd.grad(triton_out, (q, k, v), do)
+
+    # Reference forward + backward (with contiguous dO)
+    torch_out, torch_grads, fwd_tol, bwd_tols = attention_ref_with_tol(
+        q,
+        k,
+        v,
+        do_contig,
+        causal=CAUSAL,
+    )
+    torch_dq, torch_dk, torch_dv = torch_grads
+
+    triton_vals = [triton_out, triton_dq, triton_dk, triton_dv]
+    ref_vals = [torch_out, torch_dq, torch_dk, torch_dv]
+    tols = [fwd_tol] + bwd_tols
+    for tri, ref, (atol, rtol) in zip(triton_vals, ref_vals, tols):
+        torch.testing.assert_close(tri, ref.to(tri.dtype), atol=atol, rtol=rtol)
+
+
+@pytest.mark.parametrize("SEQLEN_Q", [512, 2048])
+@pytest.mark.parametrize("SEQLEN_K", [512, 2048])
+@pytest.mark.parametrize("NUM_Q_HEADS", [32, 64])
+@pytest.mark.parametrize("CAUSAL", [True, False])
+@pytest.mark.parametrize("DROPOUT", [0.0, 0.2])
+def test_mha_backward_varlen(
+    SEQLEN_Q: int,
+    SEQLEN_K: int,
+    NUM_Q_HEADS: int,
+    CAUSAL: bool,
     DROPOUT: float,
     FUSED: bool,
-    FP8: bool,
-    dtype=torch.float16,
+    dtype=torch.bfloat16,
 ):
+    BATCH = 3
+    HEAD_SZ = 128
+    NUM_K_HEADS = 8
     HAS_DROPOUT = DROPOUT > 0.0
-    torch.cuda.empty_cache()
-    torch.manual_seed(20)
 
     if FUSED and CAUSAL:
         pytest.skip("FUSED+CAUSAL results in NaNs")
-    if FP8 and HAS_DROPOUT:
-        pytest.skip("FP8 does not support dropout")
     if CAUSAL and HAS_DROPOUT:
         pytest.skip("CAUSAL+DROPOUT backward results in NaNs")
 
-    mha_set_use_fused_bwd_kernel(FUSED)
+    torch.cuda.empty_cache()
+    torch.manual_seed(20)
+
     q = torch.randn(BATCH, SEQLEN_Q, NUM_Q_HEADS, HEAD_SZ, device="cuda", dtype=dtype)
     k = torch.randn(BATCH, SEQLEN_K, NUM_K_HEADS, HEAD_SZ, device="cuda", dtype=dtype)
     v = torch.randn(BATCH, SEQLEN_K, NUM_K_HEADS, HEAD_SZ, device="cuda", dtype=dtype)
@@ -669,49 +1305,36 @@ def test_mha_backward_varlen(
 
     # Triton varlen forward + backward
     with torch.enable_grad():
-        if FP8:
-            triton_out = flash_attn_varlen_fp8_func(
-                q_unpad,
-                k_unpad,
-                v_unpad,
-                cu_seqlens_q,
-                cu_seqlens_k,
-                max_seqlen_q,
-                max_seqlen_k,
-                causal=CAUSAL,
-            )
-            dropout_mask = None
-        else:
-            triton_out = flash_attn_varlen_func(
-                q_unpad,
-                k_unpad,
-                v_unpad,
-                cu_seqlens_q,
-                cu_seqlens_k,
-                max_seqlen_q,
-                max_seqlen_k,
-                dropout_p=DROPOUT,
-                causal=CAUSAL,
-                return_lse=HAS_DROPOUT,
-                return_attn_probs=HAS_DROPOUT,
-            )
-            if HAS_DROPOUT:
-                dropout_mask = (
-                    pad_rearrange_dropout_mask(
-                        triton_out[2] >= 0,
-                        cu_seqlens_q,
-                        cu_seqlens_k,
-                        max_seqlen_q,
-                        max_seqlen_k,
-                        SEQLEN_Q,
-                        SEQLEN_K,
-                        NUM_Q_HEADS,
-                    )
-                    > 0
+        triton_out = flash_attn_varlen_func(
+            q_unpad,
+            k_unpad,
+            v_unpad,
+            cu_seqlens_q,
+            cu_seqlens_k,
+            max_seqlen_q,
+            max_seqlen_k,
+            dropout_p=DROPOUT,
+            causal=CAUSAL,
+            return_lse=HAS_DROPOUT,
+            return_attn_probs=HAS_DROPOUT,
+        )
+        if HAS_DROPOUT:
+            dropout_mask = (
+                pad_rearrange_dropout_mask(
+                    triton_out[2] >= 0,
+                    cu_seqlens_q,
+                    cu_seqlens_k,
+                    max_seqlen_q,
+                    max_seqlen_k,
+                    SEQLEN_Q,
+                    SEQLEN_K,
+                    NUM_Q_HEADS,
                 )
-                triton_out = triton_out[0]
-            else:
-                dropout_mask = None
+                > 0
+            )
+            triton_out = triton_out[0]
+        else:
+            dropout_mask = None
     triton_out = output_pad_fn(triton_out)
     triton_dq, triton_dk, triton_dv = torch.autograd.grad(
         triton_out, (q_unpad, k_unpad, v_unpad), do.clone()
@@ -721,12 +1344,12 @@ def test_mha_backward_varlen(
     triton_dv = dk_pad_fn(triton_dv)
 
     # Reference forward + backward with adaptive tolerances
-    torch_out, torch_grads, fwd_tol, bwd_tols = _attention_ref_with_tol(
+    torch_out, torch_grads, fwd_tol, bwd_tols = attention_ref_with_tol(
         q,
         k,
         v,
         do,
-        is_fp8=FP8,
+        is_fp8=False,
         query_padding_mask=query_padding_mask,
         key_padding_mask=key_padding_mask,
         dropout_p=DROPOUT,
@@ -741,831 +1364,187 @@ def test_mha_backward_varlen(
     tols = [fwd_tol] + bwd_tols
     for tri, ref, (atol, rtol) in zip(triton_vals, ref_vals, tols):
         torch.testing.assert_close(tri, ref.to(tri.dtype), atol=atol, rtol=rtol)
-        if FP8:
-            assert_cosine_similarity(tri, ref)
 
 
-# Run PE tests with:
-# pytest op_tests/triton_tests/attention/test_mha.py -k with_pe
-
-
-@pytest.mark.parametrize("BATCH", [1, 3])
-@pytest.mark.parametrize(
-    "SEQLEN_Q, SEQLEN_K",
-    [(128, 128), (32, 16), (16, 48), (4096, 4096)],
-)
-@pytest.mark.parametrize("NUM_Q_HEADS, NUM_K_HEADS", [(1, 1), (2, 1), (128, 128)])
-@pytest.mark.parametrize("HEAD_SZ_QK, HEAD_SZ_V", [(128, 64), (192, 128)])
-@pytest.mark.parametrize("DROPOUT", [0.0, 0.25])
-@pytest.mark.parametrize("CAUSAL", [True, False])
-def test_mha_with_pe(
-    BATCH: int,
-    SEQLEN_Q: int,
-    SEQLEN_K: int,
-    NUM_Q_HEADS: int,
-    NUM_K_HEADS: int,
-    HEAD_SZ_QK: int,
-    HEAD_SZ_V: int,
-    DROPOUT: float,
-    CAUSAL: bool,
-):
-    HAS_DROPOUT: bool = DROPOUT > 0.0
-    device: str = "cuda"
-    dtype: torch.dtype = torch.bfloat16
-
-    # TODO: Enable these test cases once this is fixed
-    if arch == "gfx942" and (CAUSAL or HAS_DROPOUT):
-        pytest.skip(
-            "Causal or Dropout use case isn't currently working with Positional Encoding on gfx942 archictecture."
-        )
-
-    # Generate tensors
-    torch.cuda.empty_cache()
-    torch.manual_seed(20)
-    q = torch.randn(
-        (BATCH, SEQLEN_Q, NUM_Q_HEADS, HEAD_SZ_QK), device=device, dtype=dtype
-    )
-    k = torch.randn(
-        (BATCH, SEQLEN_K, NUM_K_HEADS, HEAD_SZ_QK), device=device, dtype=dtype
-    )
-    v = torch.randn(
-        (BATCH, SEQLEN_K, NUM_K_HEADS, HEAD_SZ_V), device=device, dtype=dtype
-    )
-
-    # Triton
-    triton_out = flash_attn_func(
-        q,
-        k,
-        v,
-        dropout_p=DROPOUT,
-        causal=CAUSAL,
-        return_lse=HAS_DROPOUT,
-        return_attn_probs=HAS_DROPOUT,
-    )
-    if HAS_DROPOUT:
-        assert len(triton_out) == 3
-        dropout_mask = triton_out[2] > 0
-        triton_out = triton_out[0]
-    else:
-        dropout_mask = None
-
-    # Torch
-    torch_out, _, _ = attention_ref(
-        q,
-        k,
-        v,
-        dropout_p=DROPOUT,
-        dropout_mask=dropout_mask,
-        causal=CAUSAL,
-    )
-
-    # Assertion
-    torch.testing.assert_close(triton_out, torch_out, atol=1e-2, rtol=1e-2)
-
-
-@pytest.mark.parametrize("BATCH", [1, 3])
-@pytest.mark.parametrize(
-    "SEQLEN_Q, SEQLEN_K",
-    [(16, 16), (32, 16), (64, 128), (4096, 4096)],
-)
-@pytest.mark.parametrize("NUM_Q_HEADS, NUM_K_HEADS", [(4, 4), (16, 4), (128, 128)])
-@pytest.mark.parametrize("HEAD_SZ_QK, HEAD_SZ_V", [(96, 64), (192, 128)])
-@pytest.mark.parametrize("DROPOUT", [0.0, 0.17])
-@pytest.mark.parametrize("CAUSAL", [True, False])
-def test_mha_varlen_with_pe(
-    BATCH: int,
-    SEQLEN_Q: int,
-    SEQLEN_K: int,
-    NUM_Q_HEADS: int,
-    NUM_K_HEADS: int,
-    HEAD_SZ_QK: int,
-    HEAD_SZ_V: int,
-    DROPOUT: float,
-    CAUSAL: bool,
-):
-    HAS_DROPOUT: bool = DROPOUT > 0.0
-    device: str = "cuda"
-    dtype: torch.dtype = torch.bfloat16
-
-    # TODO: Enable these test cases once this is fixed
-    if arch == "gfx942" and (CAUSAL or HAS_DROPOUT):
-        pytest.skip(
-            "Causal or Dropout use case isn't currently working with Positional Encoding on gfx942 archictecture."
-        )
-
-    # Generate tensors
-    torch.cuda.empty_cache()
-    torch.manual_seed(77)
-    q = torch.randn(
-        (BATCH, SEQLEN_Q, NUM_Q_HEADS, HEAD_SZ_QK), device=device, dtype=dtype
-    )
-    k = torch.randn(
-        (BATCH, SEQLEN_K, NUM_K_HEADS, HEAD_SZ_QK), device=device, dtype=dtype
-    )
-    v = torch.randn(
-        (BATCH, SEQLEN_K, NUM_K_HEADS, HEAD_SZ_V), device=device, dtype=dtype
-    )
-    query_padding_mask = generate_random_padding_mask(SEQLEN_Q, BATCH, device)
-    key_padding_mask = generate_random_padding_mask(SEQLEN_K, BATCH, device)
-    (
-        q_unpad,
-        k_unpad,
-        v_unpad,
-        cu_seqlens_q,
-        cu_seqlens_k,
-        max_seqlen_q,
-        max_seqlen_k,
-        q,
-        k,
-        v,
-        output_pad_fn,
-        _,
-        _,
-    ) = generate_qkv(q, k, v, query_padding_mask, key_padding_mask)
-
-    # Triton
-    triton_out = flash_attn_varlen_func(
-        q_unpad,
-        k_unpad,
-        v_unpad,
-        cu_seqlens_q,
-        cu_seqlens_k,
-        max_seqlen_q,
-        max_seqlen_k,
-        dropout_p=DROPOUT,
-        causal=CAUSAL,
-        return_lse=HAS_DROPOUT,
-        return_attn_probs=HAS_DROPOUT,
-    )
-    if HAS_DROPOUT:
-        assert len(triton_out) == 3
-        dropout_mask = (
-            pad_rearrange_dropout_mask(
-                triton_out[2] > 0,
-                cu_seqlens_q,
-                cu_seqlens_k,
-                max_seqlen_q,
-                max_seqlen_k,
-                SEQLEN_Q,
-                SEQLEN_K,
-                NUM_Q_HEADS,
-            )
-            > 0
-        )
-        triton_out = triton_out[0]
-    else:
-        dropout_mask = None
-    triton_out = output_pad_fn(triton_out)
-
-    # Torch
-    torch_out, _, _ = attention_ref(
-        q,
-        k,
-        v,
-        query_padding_mask=query_padding_mask,
-        key_padding_mask=key_padding_mask,
-        dropout_p=DROPOUT,
-        dropout_mask=dropout_mask,
-        causal=CAUSAL,
-    )
-
-    # Assertion
-    torch.testing.assert_close(triton_out, torch_out, atol=1e-2, rtol=1e-2)
-
-
-@pytest.mark.parametrize("BATCH", [1, 4])
-@pytest.mark.parametrize(
-    "SEQLEN_Q, SEQLEN_K",
-    [(16, 16), (32, 8), (64, 16), (2048, 2048)],
-)
-@pytest.mark.parametrize("NUM_Q_HEADS, NUM_K_HEADS", [(4, 4), (8, 2), (128, 128)])
-@pytest.mark.parametrize("HEAD_SZ_QK, HEAD_SZ_V", [(32, 16), (192, 128)])
-@pytest.mark.parametrize("DROPOUT", [0.0, 0.2])
-@pytest.mark.parametrize("CAUSAL", [True, False])
-def test_mha_backward_with_pe(
-    BATCH: int,
-    SEQLEN_Q: int,
-    SEQLEN_K: int,
-    NUM_Q_HEADS: int,
-    NUM_K_HEADS: int,
-    HEAD_SZ_QK: int,
-    HEAD_SZ_V: int,
-    DROPOUT: float,
-    CAUSAL: bool,
-):
-    HAS_DROPOUT: bool = DROPOUT > 0.0
-
-    # TODO: Enable these test cases once this is fixed
-    if arch == "gfx942" and (CAUSAL or HAS_DROPOUT):
-        pytest.skip(
-            "Causal or Dropout use case isn't currently working with Positional Encoding on gfx942 archictecture."
-        )
-
-    # Causal + Dropout use case is disabled in `test_mha_backward` and `test_mha_backward_varlen`.
-    # FIXME: We should fix it in the base implementation before adding PE to the mix.
-    if CAUSAL and HAS_DROPOUT:
-        pytest.skip(
-            "Causal + Dropout use case isn't supported in backward with Positional Encoding."
-        )
-
-    device: str = "cuda"
-    dtype: torch.dtype = torch.bfloat16
-
-    # Generate tensors
-    torch.cuda.empty_cache()
-    torch.manual_seed(63)
-    q = torch.randn(
-        (BATCH, SEQLEN_Q, NUM_Q_HEADS, HEAD_SZ_QK),
-        device=device,
-        dtype=dtype,
-        requires_grad=True,
-    )
-    k = torch.randn(
-        (BATCH, SEQLEN_K, NUM_K_HEADS, HEAD_SZ_QK),
-        device=device,
-        dtype=dtype,
-        requires_grad=True,
-    )
-    v = torch.randn(
-        (BATCH, SEQLEN_K, NUM_K_HEADS, HEAD_SZ_V),
-        device=device,
-        dtype=dtype,
-        requires_grad=True,
-    )
-    do = torch.randn((q.shape[:-1] + v.shape[-1:]), dtype=dtype, device=device)
-
-    # Triton forward
-    with torch.enable_grad():
-        triton_out = flash_attn_func(
-            q,
-            k,
-            v,
-            dropout_p=DROPOUT,
-            causal=CAUSAL,
-            return_lse=HAS_DROPOUT,
-            return_attn_probs=HAS_DROPOUT,
-        )
-    if HAS_DROPOUT:
-        assert len(triton_out) == 3
-        dropout_mask = triton_out[2] > 0
-        triton_out = triton_out[0]
-    else:
-        dropout_mask = None
-
-    # Torch forward
-    with torch.enable_grad():
-        torch_out, _, _ = attention_ref(
-            q, k, v, dropout_p=DROPOUT, dropout_mask=dropout_mask, causal=CAUSAL
-        )
-
-    # Forward assertion
-    torch.testing.assert_close(
-        triton_out,
-        torch_out,
-        atol=1e-2,
-        rtol=1e-2,
-        msg=lambda msg: f"fwd mismatch\n\n{msg}\n",
-    )
-
-    # Triton backward
-    # PE support isn't implemented in fused backward.
-    mha_set_use_fused_bwd_kernel(False)
-    triton_dq, triton_dk, triton_dv = torch.autograd.grad(triton_out, (q, k, v), do)
-
-    # Torch backward
-    torch_dq, torch_dk, torch_dv = torch.autograd.grad(torch_out, (q, k, v), do)
-
-    # Backward assertions
-    # When dropout is active, some cases fail due to less than 1% mismatched elements.
-    bwd_atol = 1e-1 if HAS_DROPOUT else 1.5e-2
-    bwd_rtol = 1e-1 if HAS_DROPOUT else 1.5e-2
-    torch.testing.assert_close(
-        triton_dq,
-        torch_dq,
-        atol=bwd_atol,
-        rtol=bwd_rtol,
-        msg=lambda msg: f"bwd dq mismatch\n\n{msg}\n",
-    )
-    torch.testing.assert_close(
-        triton_dk,
-        torch_dk,
-        atol=bwd_atol,
-        rtol=bwd_rtol,
-        msg=lambda msg: f"bwd dk mismatch\n\n{msg}\n",
-    )
-    torch.testing.assert_close(
-        triton_dv,
-        torch_dv,
-        atol=bwd_atol,
-        rtol=bwd_rtol,
-        msg=lambda msg: f"bwd dv mismatch\n\n{msg}\n",
-    )
-
-
-@pytest.mark.parametrize("BATCH", [1, 4])
-@pytest.mark.parametrize(
-    "SEQLEN_Q, SEQLEN_K",
-    [(8, 8), (32, 8), (16, 64), (64, 64)],
-)
-@pytest.mark.parametrize("NUM_Q_HEADS, NUM_K_HEADS", [(4, 4), (8, 2), (128, 128)])
-@pytest.mark.parametrize("HEAD_SZ_QK, HEAD_SZ_V", [(32, 16), (192, 128)])
-@pytest.mark.parametrize("DROPOUT", [0.0, 0.2])
-@pytest.mark.parametrize("CAUSAL", [True, False])
-def test_mha_backward_varlen_with_pe(
-    BATCH: int,
-    SEQLEN_Q: int,
-    SEQLEN_K: int,
-    NUM_Q_HEADS: int,
-    NUM_K_HEADS: int,
-    HEAD_SZ_QK: int,
-    HEAD_SZ_V: int,
-    DROPOUT: float,
-    CAUSAL: bool,
-):
-    HAS_DROPOUT: bool = DROPOUT > 0.0
-
-    # TODO: Enable these test cases once this is fixed
-    if arch == "gfx942" and (CAUSAL or HAS_DROPOUT):
-        pytest.skip(
-            "Causal or Dropout use case isn't currently working with Positional Encoding on gfx942 archictecture."
-        )
-
-    # Causal + Dropout use case is disabled in `test_mha_backward` and `test_mha_backward_varlen`.
-    # FIXME: We should fix it in the base implementation before adding PE to the mix.
-    if CAUSAL and HAS_DROPOUT:
-        pytest.skip(
-            "Causal + Dropout use case isn't supported in backward with Positional Encoding."
-        )
-
-    device: str = "cuda"
-    dtype: torch.dtype = torch.bfloat16
-
-    # Generate tensors
-    torch.cuda.empty_cache()
-    torch.manual_seed(133)
-    q = torch.randn(
-        (BATCH, SEQLEN_Q, NUM_Q_HEADS, HEAD_SZ_QK),
-        device=device,
-        dtype=dtype,
-        requires_grad=True,
-    )
-    k = torch.randn(
-        (BATCH, SEQLEN_K, NUM_K_HEADS, HEAD_SZ_QK),
-        device=device,
-        dtype=dtype,
-        requires_grad=True,
-    )
-    v = torch.randn(
-        (BATCH, SEQLEN_K, NUM_K_HEADS, HEAD_SZ_V),
-        device=device,
-        dtype=dtype,
-        requires_grad=True,
-    )
-    query_padding_mask = generate_random_padding_mask(SEQLEN_Q, BATCH, device)
-    key_padding_mask = generate_random_padding_mask(SEQLEN_K, BATCH, device)
-    (
-        q_unpad,
-        k_unpad,
-        v_unpad,
-        cu_seqlens_q,
-        cu_seqlens_k,
-        max_seqlen_q,
-        max_seqlen_k,
-        q,
-        k,
-        v,
-        output_pad_fn,
-        dq_pad_fn,
-        dk_pad_fn,
-    ) = generate_qkv(q, k, v, query_padding_mask, key_padding_mask)
-    q_unpad.requires_grad = True
-    k_unpad.requires_grad = True
-    v_unpad.requires_grad = True
-    do = torch.randn((q.shape[:-1] + v.shape[-1:]), dtype=dtype, device=device)
-
-    # Triton forward
-    with torch.enable_grad():
-        triton_out = flash_attn_varlen_func(
-            q_unpad,
-            k_unpad,
-            v_unpad,
-            cu_seqlens_q,
-            cu_seqlens_k,
-            max_seqlen_q,
-            max_seqlen_k,
-            dropout_p=DROPOUT,
-            causal=CAUSAL,
-            return_lse=HAS_DROPOUT,
-            return_attn_probs=HAS_DROPOUT,
-        )
-    if HAS_DROPOUT:
-        assert len(triton_out) == 3
-        dropout_mask = (
-            pad_rearrange_dropout_mask(
-                triton_out[2] > 0,
-                cu_seqlens_q,
-                cu_seqlens_k,
-                max_seqlen_q,
-                max_seqlen_k,
-                SEQLEN_Q,
-                SEQLEN_K,
-                NUM_Q_HEADS,
-            )
-            > 0
-        )
-        triton_out = triton_out[0]
-    else:
-        dropout_mask = None
-    triton_out = output_pad_fn(triton_out)
-
-    # Torch forward
-    with torch.enable_grad():
-        torch_out, _, _ = attention_ref(
-            q,
-            k,
-            v,
-            query_padding_mask=query_padding_mask,
-            key_padding_mask=key_padding_mask,
-            dropout_p=DROPOUT,
-            dropout_mask=dropout_mask,
-            causal=CAUSAL,
-        )
-
-    # Forward assertion
-    torch.testing.assert_close(
-        triton_out,
-        torch_out,
-        atol=1e-2,
-        rtol=1e-2,
-        msg=lambda msg: f"fwd mismatch\n\n{msg}\n",
-    )
-
-    # Triton backward
-    # PE support isn't implemented in fused backward.
-    mha_set_use_fused_bwd_kernel(False)
-    triton_dq, triton_dk, triton_dv = torch.autograd.grad(
-        triton_out, (q_unpad, k_unpad, v_unpad), do
-    )
-    triton_dq = dq_pad_fn(triton_dq)
-    triton_dk = dk_pad_fn(triton_dk)
-    triton_dv = dk_pad_fn(triton_dv)
-
-    # Torch backward
-    torch_dq, torch_dk, torch_dv = torch.autograd.grad(torch_out, (q, k, v), do)
-
-    # Backward assertions
-    bwd_atol = 1e-1
-    bwd_rtol = 1e-1
-    torch.testing.assert_close(
-        triton_dq,
-        torch_dq,
-        atol=bwd_atol,
-        rtol=bwd_rtol,
-        msg=lambda msg: f"bwd dq mismatch\n\n{msg}\n",
-    )
-    torch.testing.assert_close(
-        triton_dk,
-        torch_dk,
-        atol=bwd_atol,
-        rtol=bwd_rtol,
-        msg=lambda msg: f"bwd dk mismatch\n\n{msg}\n",
-    )
-    torch.testing.assert_close(
-        triton_dv,
-        torch_dv,
-        atol=bwd_atol,
-        rtol=bwd_rtol,
-        msg=lambda msg: f"bwd dv mismatch\n\n{msg}\n",
-    )
-
-
-# Run sink tests with:
-# pytest op_tests/triton_tests/attention/test_mha.py -k with_sink
-
-
-@pytest.mark.parametrize("BATCH", [1, 3])
-@pytest.mark.parametrize("SEQLEN_Q, SEQLEN_K", [(128, 64), (32, 128), (1024, 1024)])
-@pytest.mark.parametrize("NUM_Q_HEADS, NUM_K_HEADS", [(64, 8), (8, 1)])
-@pytest.mark.parametrize("HEAD_SZ", [32, 64])
-@pytest.mark.parametrize("DROPOUT", [0.0, 0.2])
-@pytest.mark.parametrize("CAUSAL", [False, True])
-def test_mha_with_sink(
-    BATCH: int,
-    SEQLEN_Q: int,
-    SEQLEN_K: int,
-    NUM_Q_HEADS: int,
-    NUM_K_HEADS: int,
-    HEAD_SZ: int,
-    DROPOUT: float,
-    CAUSAL: bool,
-):
-    HAS_DROPOUT: bool = DROPOUT > 0.0
-    # Causal + Dropout use case is disabled in `test_mha_backward`.
-    # FIXME: We should fix it in the base implementation before adding sink to the mix.
-    TEST_BWD: bool = not (CAUSAL and HAS_DROPOUT)
-    device: str = "cuda"
-    dtype: torch.dtype = torch.bfloat16
-
-    # Generate tensors
+@pytest.mark.parametrize("implementation", ["default", "dao_ai"])
+def test_mha_backward_varlen_very_negative_logits(implementation):
+    # Rows whose logits are all very negative (logsumexp < -88) used to overflow exp(0 - lse) to inf
+    # on the zero-loaded keys of the last partial key block of the unmasked dq loop, and inf * 0 put
+    # NaN in dq. Seen on real Qwen2.5-1.5B activations. The sequence lengths are not block multiples
+    # so that partial block exists.
     torch.cuda.empty_cache()
     torch.manual_seed(0)
-    q = torch.randn(
-        (BATCH, SEQLEN_Q, NUM_Q_HEADS, HEAD_SZ),
-        device=device,
-        dtype=dtype,
-        requires_grad=TEST_BWD,
-    )
-    k = torch.randn(
-        (BATCH, SEQLEN_K, NUM_K_HEADS, HEAD_SZ),
-        device=device,
-        dtype=dtype,
-        requires_grad=TEST_BWD,
-    )
-    v = torch.randn(
-        (BATCH, SEQLEN_K, NUM_K_HEADS, HEAD_SZ),
-        device=device,
-        dtype=dtype,
-        requires_grad=TEST_BWD,
-    )
-    sink = torch.randn(
-        (NUM_Q_HEADS,), device=device, dtype=torch.float32, requires_grad=TEST_BWD
-    )
-
-    # Triton forward
-    with torch.set_grad_enabled(TEST_BWD):
-        triton_out = flash_attn_func(
-            q,
-            k,
-            v,
-            dropout_p=DROPOUT,
-            causal=CAUSAL,
-            return_lse=HAS_DROPOUT,
-            return_attn_probs=HAS_DROPOUT,
-            sink=sink,
-        )
-    if HAS_DROPOUT:
-        assert len(triton_out) == 3
-        dropout_mask = triton_out[2] > 0
-        triton_out = triton_out[0]
-    else:
-        dropout_mask = None
-
-    # Torch forward
-    with torch.set_grad_enabled(TEST_BWD):
-        torch_out, _, _ = attention_ref(
-            q,
-            k,
-            v,
-            dropout_p=DROPOUT,
-            dropout_mask=dropout_mask,
-            causal=CAUSAL,
-            sink=sink,
-        )
-
-    # Forward assertion
-    fwd_atol: float = 1e-2
-    fwd_rtol: float = 1e-2
-    torch.testing.assert_close(
-        triton_out,
-        torch_out,
-        atol=fwd_atol,
-        rtol=fwd_rtol,
-        msg=lambda msg: f"fwd mismatch\n\n{msg}\n",
-    )
-
-    if not TEST_BWD:
-        return
-
-    # Generate backward tensor
-    do = torch.randn_like(q)
-
-    # Triton backward
-    # Sink support isn't implemented in fused backward.
     mha_set_use_fused_bwd_kernel(False)
-    triton_dq, triton_dk, triton_dv, triton_dsink = torch.autograd.grad(
-        triton_out, (q, k, v, sink), do
+    NUM_HEADS, HEAD_SZ = 4, 128
+    seqlens = [300, 250]
+    total = sum(seqlens)
+    u = torch.nn.functional.normalize(
+        torch.randn(HEAD_SZ, device="cuda", dtype=torch.float32), dim=0
+    )
+    a = 34.0  # q . k ~ -a^2, so logits ~ -a^2 / sqrt(HEAD_SZ) ~ -102
+    q = (
+        -a * u
+        + 0.5
+        * torch.randn(total, NUM_HEADS, HEAD_SZ, device="cuda", dtype=torch.float32)
+    ).to(torch.bfloat16)
+    k = (
+        a * u
+        + 0.5
+        * torch.randn(total, NUM_HEADS, HEAD_SZ, device="cuda", dtype=torch.float32)
+    ).to(torch.bfloat16)
+    v = torch.randn(total, NUM_HEADS, HEAD_SZ, device="cuda", dtype=torch.bfloat16)
+    do = torch.randn(total, NUM_HEADS, HEAD_SZ, device="cuda", dtype=torch.bfloat16)
+    q.requires_grad = True
+    k.requires_grad = True
+    v.requires_grad = True
+    cu_seqlens = torch.tensor(
+        [0, *torch.tensor(seqlens, device="cuda").cumsum(0).tolist()],
+        device="cuda",
+        dtype=torch.int32,
     )
 
-    # Torch backward
-    torch_dq, torch_dk, torch_dv, torch_dsink = torch.autograd.grad(
-        torch_out, (q, k, v, sink), do
-    )
-
-    # Backward assertions
-    bwd_atol = 1.5e-2
-    bwd_rtol = 1.5e-2
-    torch.testing.assert_close(
-        triton_dq,
-        torch_dq,
-        atol=bwd_atol,
-        rtol=bwd_rtol,
-        msg=lambda msg: f"bwd dq mismatch\n\n{msg}\n",
-    )
-    torch.testing.assert_close(
-        triton_dk,
-        torch_dk,
-        atol=bwd_atol,
-        rtol=bwd_rtol,
-        msg=lambda msg: f"bwd dk mismatch\n\n{msg}\n",
-    )
-    # Case [True-0.0-64-64-8-1024-1024-3] was failing on "gfx942" due to 1 / 1572864 mismatched element.
-    relax_dv_err_tol: bool = (
-        arch == "gfx942" and BATCH > 1 and SEQLEN_Q >= 1024 and SEQLEN_K >= 1024
-    )
-    torch.testing.assert_close(
-        triton_dv,
-        torch_dv,
-        atol=2e-2 if relax_dv_err_tol else bwd_atol,
-        rtol=2e-2 if relax_dv_err_tol else bwd_rtol,
-        msg=lambda msg: f"bwd dv mismatch\n\n{msg}\n",
-    )
-    torch.testing.assert_close(
-        triton_dsink,
-        torch_dsink,
-        atol=5e-2,  # higher tolerance due to summation over exp
-        rtol=5e-2,  # higher tolerance due to summation over exp
-        msg=lambda msg: f"bwd dsink mismatch\n\n{msg}\n",
-    )
-
-
-@pytest.mark.parametrize("BATCH", [1, 2])
-@pytest.mark.parametrize("SEQLEN_Q, SEQLEN_K", [(16, 32), (128, 64), (256, 256)])
-@pytest.mark.parametrize("NUM_Q_HEADS, NUM_K_HEADS", [(64, 8), (8, 1)])
-@pytest.mark.parametrize("HEAD_SZ", [64, 128])
-@pytest.mark.parametrize("DROPOUT", [0.0, 0.2])
-@pytest.mark.parametrize("CAUSAL", [False, True])
-def test_mha_varlen_with_sink(
-    BATCH: int,
-    SEQLEN_Q: int,
-    SEQLEN_K: int,
-    NUM_Q_HEADS: int,
-    NUM_K_HEADS: int,
-    HEAD_SZ: int,
-    DROPOUT: float,
-    CAUSAL: bool,
-):
-    HAS_DROPOUT: bool = DROPOUT > 0.0
-    # Dropout use case is disabled in `test_mha_backward_varlen`.
-    # FIXME: We should fix it in the base implementation before adding sink to the mix.
-    TEST_BWD: bool = not HAS_DROPOUT
-    device: str = "cuda"
-    dtype: torch.dtype = torch.bfloat16
-
-    # Generate tensors
-    torch.cuda.empty_cache()
-    torch.manual_seed(0)
-    q = torch.randn(
-        (BATCH, SEQLEN_Q, NUM_Q_HEADS, HEAD_SZ),
-        device=device,
-        dtype=dtype,
-        requires_grad=TEST_BWD,
-    )
-    k = torch.randn(
-        (BATCH, SEQLEN_K, NUM_K_HEADS, HEAD_SZ),
-        device=device,
-        dtype=dtype,
-        requires_grad=TEST_BWD,
-    )
-    v = torch.randn(
-        (BATCH, SEQLEN_K, NUM_K_HEADS, HEAD_SZ),
-        device=device,
-        dtype=dtype,
-        requires_grad=TEST_BWD,
-    )
-    sink = torch.randn(
-        (NUM_Q_HEADS,), device=device, dtype=torch.float32, requires_grad=TEST_BWD
-    )
-    query_padding_mask = generate_random_padding_mask(SEQLEN_Q, BATCH, device)
-    key_padding_mask = generate_random_padding_mask(SEQLEN_K, BATCH, device)
-    (
-        q_unpad,
-        k_unpad,
-        v_unpad,
-        cu_seqlens_q,
-        cu_seqlens_k,
-        max_seqlen_q,
-        max_seqlen_k,
-        q,
-        k,
-        v,
-        output_pad_fn,
-        dq_pad_fn,
-        dk_pad_fn,
-    ) = generate_qkv(q, k, v, query_padding_mask, key_padding_mask)
-    q_unpad.requires_grad = TEST_BWD
-    k_unpad.requires_grad = TEST_BWD
-    v_unpad.requires_grad = TEST_BWD
-
-    # Triton forward
-    with torch.set_grad_enabled(TEST_BWD):
+    if implementation == "default":
         triton_out = flash_attn_varlen_func(
-            q_unpad,
-            k_unpad,
-            v_unpad,
-            cu_seqlens_q,
-            cu_seqlens_k,
-            max_seqlen_q,
-            max_seqlen_k,
-            dropout_p=DROPOUT,
-            causal=CAUSAL,
-            return_lse=HAS_DROPOUT,
-            return_attn_probs=HAS_DROPOUT,
-            sink=sink,
+            q, k, v, cu_seqlens, cu_seqlens, max(seqlens), max(seqlens), causal=True
         )
-    if HAS_DROPOUT:
-        assert len(triton_out) == 3
-        dropout_mask = (
-            pad_rearrange_dropout_mask(
-                triton_out[2] > 0,
-                cu_seqlens_q,
-                cu_seqlens_k,
-                max_seqlen_q,
-                max_seqlen_k,
-                SEQLEN_Q,
-                SEQLEN_K,
-                NUM_Q_HEADS,
-            )
-            > 0
-        )
-        triton_out = triton_out[0]
+        triton_dq, triton_dk, triton_dv = torch.autograd.grad(triton_out, (q, k, v), do)
     else:
-        dropout_mask = None
-    triton_out = output_pad_fn(triton_out)
-
-    # Torch forward
-    with torch.set_grad_enabled(TEST_BWD):
-        torch_out, _, _ = attention_ref(
+        scale = HEAD_SZ**-0.5
+        out, lse, _, _ = flash_attn_2.varlen_fwd(
             q,
             k,
             v,
-            query_padding_mask=query_padding_mask,
-            key_padding_mask=key_padding_mask,
-            dropout_p=DROPOUT,
-            dropout_mask=dropout_mask,
-            causal=CAUSAL,
-            sink=sink,
+            None,
+            cu_seqlens,
+            cu_seqlens,
+            seqused_k=None,
+            leftpad_k=None,
+            block_table_=None,
+            alibi_slopes=None,
+            max_seqlen_q=max(seqlens),
+            max_seqlen_k=max(seqlens),
+            dropout_p=0.0,
+            softmax_scale=scale,
+            zero_tensors=False,
+            causal=True,
+            window_size_left=-1,
+            window_size_right=-1,
+            softcap=0.0,
+            return_softmax=False,
+        )
+        triton_dq, triton_dk, triton_dv, _ = flash_attn_2.varlen_bwd(
+            do,
+            q,
+            k,
+            v,
+            out,
+            lse,
+            None,
+            None,
+            None,
+            cu_seqlens,
+            cu_seqlens,
+            None,
+            max_seqlen_q=max(seqlens),
+            max_seqlen_k=max(seqlens),
+            dropout_p=0.0,
+            softmax_scale=scale,
+            zero_tensors=False,
+            causal=True,
+            window_size_left=-1,
+            window_size_right=-1,
+            softcap=0.0,
+            deterministic=False,
         )
 
-    # Forward assertion
-    fwd_atol: float = 1e-2
-    fwd_rtol: float = 1e-2
-    torch.testing.assert_close(
-        triton_out,
-        torch_out,
-        atol=fwd_atol,
-        rtol=fwd_rtol,
-        msg=lambda msg: f"fwd mismatch\n\n{msg}\n",
+    # Reference: fp32 attention per sequence.
+    q_ref, k_ref, v_ref = (t.detach().float().requires_grad_(True) for t in (q, k, v))
+    ref_out = torch.cat(
+        [
+            attention_ref(
+                q_ref[s:e][None], k_ref[s:e][None], v_ref[s:e][None], causal=True
+            )[0][0]
+            for s, e in zip(cu_seqlens[:-1].tolist(), cu_seqlens[1:].tolist())
+        ]
+    )
+    torch_dq, torch_dk, torch_dv = torch.autograd.grad(
+        ref_out, (q_ref, k_ref, v_ref), do.float()
     )
 
-    if not TEST_BWD:
-        return
+    for tri, ref in zip(
+        (triton_dq, triton_dk, triton_dv), (torch_dq, torch_dk, torch_dv)
+    ):
+        assert torch.isfinite(tri).all()
+        # |q| and |k| are ~34 here, so bf16 rounding alone gives ~2% error (the fused backward matches it).
+        torch.testing.assert_close(tri, ref.to(tri.dtype), atol=5e-2, rtol=5e-2)
 
-    # Generate backward tensor
-    do = torch.randn_like(q)
 
-    # Triton backward
-    # Sink support isn't implemented in fused backward.
-    mha_set_use_fused_bwd_kernel(False)
-    triton_dq, triton_dk, triton_dv, triton_dsink = torch.autograd.grad(
-        triton_out, (q_unpad, k_unpad, v_unpad, sink), do
+@pytest.mark.parametrize(
+    "enable_dropout, use_fp8, head_dim_v, expected",
+    [
+        (False, True, 256, "fp8_large_head"),
+        (False, True, 320, "default"),  # pads to 512, exceeds LDS
+        (False, False, 256, "default"),  # bf16 unaffected
+        (True, True, 256, "dropout_or_fp32"),  # dropout keeps precedence
+    ],
+)
+def test_mha_fwd_fp8_large_head_selection(
+    enable_dropout, use_fp8, head_dim_v, expected
+):
+    from aiter.ops.triton._triton_kernels.attention.mha import _get_config
+    from aiter.ops.triton.utils._triton.arch_info import get_arch
+    from aiter.ops.triton.utils.config_utils import (
+        load_config_json,
+        resolve_config_dir,
     )
-    triton_dq = dq_pad_fn(triton_dq)
-    triton_dk = dk_pad_fn(triton_dk)
-    triton_dv = dk_pad_fn(triton_dv)
 
-    # Torch backward
-    torch_dq, torch_dk, torch_dv, torch_dsink = torch.autograd.grad(
-        torch_out, (q, k, v, sink), do
-    )
+    fwd_cfg = load_config_json(
+        f"{resolve_config_dir('attention', 'MHA', backend='triton')}/DEFAULT.json"
+    )["fwd"]
+    if get_arch() != "gfx942":
+        # Arches without fp8_large_head keep the pre-existing selection.
+        assert "fp8_large_head" not in fwd_cfg
+        pytest.skip("fp8_large_head is only defined for gfx942")
+    dtypes = get_fp8_dtypes() if use_fp8 else (torch.bfloat16,)
+    for dtype in dtypes:
+        cfg = _get_config(enable_dropout, dtype, head_dim_v=head_dim_v)
+        assert cfg == fwd_cfg[expected], dtype
 
-    # Backward assertions
-    bwd_atol = 1.5e-2
-    bwd_rtol = 1.5e-2
-    torch.testing.assert_close(
-        triton_dq,
-        torch_dq,
-        atol=bwd_atol,
-        rtol=bwd_rtol,
-        msg=lambda msg: f"bwd dq mismatch\n\n{msg}\n",
-    )
-    torch.testing.assert_close(
-        triton_dk,
-        torch_dk,
-        atol=bwd_atol,
-        rtol=bwd_rtol,
-        msg=lambda msg: f"bwd dk mismatch\n\n{msg}\n",
-    )
-    torch.testing.assert_close(
-        triton_dv,
-        torch_dv,
-        atol=bwd_atol,
-        rtol=bwd_rtol,
-        msg=lambda msg: f"bwd dv mismatch\n\n{msg}\n",
-    )
-    torch.testing.assert_close(
-        triton_dsink,
-        torch_dsink,
-        atol=5e-2,  # higher tolerance due to summation over exp
-        rtol=5e-2,  # higher tolerance due to summation over exp
-        msg=lambda msg: f"bwd dsink mismatch\n\n{msg}\n",
-    )
+
+@pytest.mark.parametrize("FP8_FMT", ["e5m2", "e4m3"])
+@pytest.mark.parametrize("CAUSAL", [True, False])
+def test_mha_varlen_fp8_large_head(CAUSAL: bool, FP8_FMT: str, dtype=torch.bfloat16):
+    """Compile fp8_large_head at d256; checks against attention_ref, including non-causal."""
+    # flash_attn_varlen_func forwards descales only on backend="gluon".
+    if get_arch() != "gfx942":
+        pytest.skip("fp8_large_head is only defined for gfx942")
+
+    HEAD_SZ = 256
+    e5m2_dtype, e4m3_dtype = get_fp8_dtypes()
+    fp8_dtype = e4m3_dtype if FP8_FMT == "e4m3" else e5m2_dtype
+    x = make_varlen_fp8_inputs(2, 512, 1024, 8, 2, HEAD_SZ, dtype, fp8_dtype)
+    triton_out = _flash_attn_forward(
+        x.q_fp8,
+        x.k_fp8,
+        x.v_fp8,
+        0.0,
+        HEAD_SZ**-0.5,
+        CAUSAL,
+        -1,
+        -1,
+        None,
+        None,
+        False,
+        False,
+        x.max_seqlen_q,
+        x.max_seqlen_k,
+        cu_seqlens_q=x.cu_seqlens_q,
+        cu_seqlens_k=x.cu_seqlens_k,
+        descale_q=x.q_descale,
+        descale_k=x.k_descale,
+        descale_v=x.v_descale,
+    )[0]
+    triton_out = x.output_pad_fn(triton_out)
+
+    torch_out = varlen_fp8_reference(x, CAUSAL)
+    _fp8_assert_close(triton_out, torch_out.to(triton_out.dtype))

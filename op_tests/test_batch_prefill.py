@@ -1,22 +1,35 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
+import argparse
+import contextlib
+import ctypes
 import itertools
 import math
 import os
-import pytest
-import torch
+import sys
+import weakref
 
 import pandas as pd
+import pytest
+import torch
+from einops import rearrange, repeat
 
 import aiter
-from aiter import dtypes
-from aiter import per_tensor_quant
-from einops import rearrange, repeat
-import argparse
-
+from aiter import dtypes, per_tensor_quant
+from aiter.jit.utils.chip_info import get_gfx_runtime
 from aiter.test_common import (
+    benchmark,
+    checkAllclose,
     perftest,
+    run_perftest,
+)
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from op_tests.triton_tests.utils.test_common_utils import (
+    is_gpu_memory_fault,
+    run_in_subprocess,
 )
 
 
@@ -139,19 +152,11 @@ def should_skip_rocm72_issue(causal, logits_soft_cap):
 
     # Only skip on ROCm 7.2.x + gfx950
     major, minor = rocm_version
-    if (major, minor) == (7, 2) and gpu_arch == "gfx950":
-        return True
-
-    return False
+    return bool((major, minor) == (7, 2) and gpu_arch == "gfx950")
 
 
 def check_common_skip_conditions(
     is_input_fp8: bool,
-    dtype,
-    causal: bool,
-    kv_len: int,
-    qo_len: int,
-    contiguous_kv: bool,
     return_lse: bool = False,
 ) -> bool:
     """
@@ -159,20 +164,13 @@ def check_common_skip_conditions(
     Returns True if test should be skipped.
     """
 
-    if skip_test_if(
-        causal and kv_len < qo_len,
-        "kv_len < qo_len is not allowed if causal=True",
-    ):
-        return True
-
     # FP8 is inference-only, no backward pass needed, so LSE is not required
-    if skip_test_if(
-        is_input_fp8 and return_lse,
-        "FP8 is inference-only, LSE not needed for backward pass",
-    ):
-        return True
-
-    return False
+    return bool(
+        skip_test_if(
+            is_input_fp8 and return_lse,
+            "FP8 is inference-only, LSE not needed for backward pass",
+        )
+    )
 
 
 def check_layout_skip_conditions(
@@ -330,7 +328,7 @@ def ref_masked_attention(
     attn_weights = scale * torch.einsum("qhd,khd->hqk", query.float(), key.float())
 
     if 0 < logits_soft_cap:
-        mode = int(os.environ.get("CK_TILE_ATTENTION_LOGITS_SOFT_CAP_DEFAULT", 0))
+        mode = int(os.environ.get("CK_TILE_ATTENTION_LOGITS_SOFT_CAP_DEFAULT", "0"))
         if mode == 0:
             attn_weights = logits_soft_cap * torch.tanh(attn_weights / logits_soft_cap)
         else:
@@ -671,9 +669,7 @@ def test_batch_prefill_page_size_1_linear_sglang(
     page_size = 1
 
     # Skip conditions
-    if check_common_skip_conditions(
-        is_input_fp8, dtype, causal, kv_len, qo_len, contiguous_kv, return_lse
-    ):
+    if check_common_skip_conditions(is_input_fp8, return_lse):
         return
     if check_layout_skip_conditions(
         "linear",
@@ -820,7 +816,14 @@ def test_batch_prefill_page_size_1_linear_sglang(
             kv_last_page_lens=kv_last_page_len_gpu,
         )
 
-        verify_fp8_output(out_fp8, o_ref)
+        # Causal + kv_len < qo_len: rows with few valid K positions amplify
+        # FP8 quantization error (not averaged over many attention targets).
+        # Larger head_dim accumulates more rounding error in dot products
+        # (CK's own FP8BF16 atol is 0.18 for reference).
+        fp8_threshold = 0.06 if causal and kv_len < qo_len else 0.055
+        if head_dim > 128:
+            fp8_threshold = max(fp8_threshold, 0.06)
+        verify_fp8_output(out_fp8, o_ref, threshold=fp8_threshold)
         rtol, atol = get_tolerances(dtype, is_fp8=True)
         torch.testing.assert_close(out_ref, o_ref, rtol=rtol, atol=atol)
     else:
@@ -893,7 +896,7 @@ def test_batch_prefill_page_size_1_linear_sglang(
 )
 @pytest.mark.parametrize("page_size", [16, 1024])
 @pytest.mark.parametrize("num_qo_heads,num_kv_heads", [(8, 1), (16, 1)])
-@pytest.mark.parametrize("head_dim", [128])
+@pytest.mark.parametrize("head_dim", [128, 256])
 @pytest.mark.parametrize("causal", [False, True])
 @pytest.mark.parametrize("logits_soft_cap", [0.0, 30.0])
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
@@ -933,9 +936,7 @@ def test_batch_prefill(
     k_vector_size_fp8 = get_vector_size(dtypes.fp8)
 
     # Skip conditions
-    if check_common_skip_conditions(
-        is_input_fp8, dtype, causal, kv_len, qo_len, contiguous_kv, return_lse
-    ):
+    if check_common_skip_conditions(is_input_fp8, return_lse):
         return {"status": "skipped"}
     if check_layout_skip_conditions(
         kvcache_layout,
@@ -1106,7 +1107,14 @@ def test_batch_prefill(
             profile=False,
         )
 
-        verify_fp8_output(out_fp8, o_ref)
+        # Causal + kv_len < qo_len: rows with few valid K positions amplify
+        # FP8 quantization error (not averaged over many attention targets).
+        # Larger head_dim accumulates more rounding error in dot products
+        # (CK's own FP8BF16 atol is 0.18 for reference).
+        fp8_threshold = 0.06 if causal and kv_len < qo_len else 0.055
+        if head_dim > 128:
+            fp8_threshold = max(fp8_threshold, 0.06)
+        verify_fp8_output(out_fp8, o_ref, threshold=fp8_threshold)
         rtol, atol = get_tolerances(dtype, is_fp8=False)
         torch.testing.assert_close(out_ref, o_ref, rtol=rtol, atol=atol)
     else:
@@ -1252,18 +1260,18 @@ def run_ck(
         max_seqlen_q,
         max_seqlen_k,
     )
-    kernel_kwargs = dict(
-        causal=causal,
-        logits_soft_cap=logits_soft_cap,
-        q_descale=q_descale,
-        k_descale=k_descale,
-        v_descale=v_descale,
-        kv_block_descale=kv_block_descale,
-        kv_last_page_lens=kv_last_page_lens,
-        block_table=block_table,
-        seqlen_k=seqlen_k,
-        return_lse=return_lse,
-    )
+    kernel_kwargs = {
+        "causal": causal,
+        "logits_soft_cap": logits_soft_cap,
+        "q_descale": q_descale,
+        "k_descale": k_descale,
+        "v_descale": v_descale,
+        "kv_block_descale": kv_block_descale,
+        "kv_last_page_lens": kv_last_page_lens,
+        "block_table": block_table,
+        "seqlen_k": seqlen_k,
+        "return_lse": return_lse,
+    }
 
     if profile:
         result, time_us = profile_func(
@@ -1314,82 +1322,204 @@ def vectorize_kv_cache(
     return k_cache, v_cache
 
 
-def varlen_to_paged_kv(k_varlen, v_varlen, kv_lens, page_size=1):
-    """
-    Convert varlen format K/V to paged KV cache format.
+@pytest.mark.parametrize("causal", [False, True])
+@pytest.mark.parametrize(
+    "batch_size,qo_len,kv_len,num_qo_heads,num_kv_heads,randomize_lengths",
+    [
+        (1, 512, 512, 8, 1, False),
+        (1, 128, 1024, 8, 1, False),
+        (2, 512, 768, 8, 1, True),
+        (2, 256, 256, 16, 2, False),
+    ],
+)
+def test_batch_prefill_hd256_fp8_page64_asm(
+    causal,
+    batch_size,
+    qo_len,
+    kv_len,
+    num_qo_heads,
+    num_kv_heads,
+    randomize_lengths,
+):
+    """LINEAR FP8 hd256 page_size=64 -- asm PAGED_VARLEN (packed Q/O + varlen)."""
+    if skip_test_if(
+        get_gpu_arch() != "gfx950",
+        "hd256 FP8 page_size=64 asm is gfx950-only",
+    ):
+        return
+    torch.manual_seed(19378)
+    page_size = 64
+    head_dim = 256
+    dtype = torch.bfloat16
+    k_vector_size_fp8 = get_vector_size(dtypes.fp8)
 
-    Args:
-        k_varlen: [total_tokens, num_kv_heads, head_dim]
-        v_varlen: [total_tokens, num_kv_heads, head_dim]
-        kv_lens: [batch_size] - length of each sequence
-        page_size: tokens per page
-
-    Returns:
-        kv_data: [total_num_pages, 2, page_size, num_kv_heads, head_dim]
-        kv_indptr: [batch_size + 1]
-        kv_indices: [total_num_pages + padding]
-    """
-    batch_size = len(kv_lens)
-    num_kv_heads = k_varlen.shape[1]
-    head_dim = k_varlen.shape[2]
-    dtype = k_varlen.dtype
-    device = k_varlen.device
-
-    # Calculate number of pages needed
-    max_kv_len = kv_lens.max().item()
-    max_num_pages_per_seq = (max_kv_len + page_size - 1) // page_size
-    total_num_pages = max_num_pages_per_seq * batch_size
-
-    # Create paged KV cache
-    kv_data = torch.zeros(
-        total_num_pages,
-        2,
+    qo_lens = build_qo_lens(batch_size, qo_len, randomize=randomize_lengths)
+    q_indptr_cpu = convert_lens_to_indptr(qo_lens)
+    q = build_q_tensor_for_test(
+        qo_lens, batch_size, qo_len, num_qo_heads, head_dim, dtype, -10, 10, True
+    )
+    kv_lens = build_kv_lens(batch_size, kv_len, qo_lens, randomize=randomize_lengths)
+    kv_cache = build_paged_kv_cache(
+        batch_size,
+        kv_len,
         page_size,
         num_kv_heads,
         head_dim,
-        dtype=dtype,
-        device=device,
+        kv_lens,
+        None,
+        None,
+        dtype,
+        use_uniform=True,
+        contiguous_kv=True,
+    )
+    q_indptr_gpu = q_indptr_cpu.to(0)
+    kv_indptr_gpu = kv_cache["kv_indptr_cpu"].to(0)
+    kv_indices_gpu = kv_cache["kv_indices_cpu"].to(0)
+    kv_last_page_len_gpu = kv_cache["kv_last_page_len_cpu"].to(0)
+    k_cache_ref, v_cache_ref = extract_kv_caches(kv_cache, True)
+
+    o_ref = build_reference_output(
+        q,
+        q_indptr_cpu,
+        kv_cache["kv_data_fp32"],
+        kv_cache["kv_indices_cpu"],
+        kv_cache["kv_indptr_cpu"],
+        kv_cache["kv_last_page_len_cpu"],
+        num_kv_heads,
+        head_dim,
+        dtype,
+        causal,
+        0.0,
+        return_lse=False,
     )
 
-    # Create page indices (identity mapping for simplicity)
-    kv_indices = torch.arange(total_num_pages, dtype=torch.int32, device="cpu")
-    kv_indices = torch.nn.functional.pad(kv_indices, (0, 128), value=0)
+    q_quant, q_descale = per_tensor_quant(q, quant_dtype=dtypes.fp8)
+    k_cache_quant, k_descale = per_tensor_quant(
+        k_cache_ref.to(dtype), quant_dtype=dtypes.fp8
+    )
+    v_cache_quant, v_descale = per_tensor_quant(
+        v_cache_ref.to(dtype), quant_dtype=dtypes.fp8
+    )
+    k_cache_quant, v_cache_quant = apply_kv_layout(
+        k_cache_quant,
+        v_cache_quant,
+        num_kv_heads,
+        head_dim,
+        page_size,
+        k_vector_size_fp8,
+        "linear",
+    )
 
-    # Fill in the data
-    kv_indptr = convert_lens_to_indptr(((kv_lens + page_size - 1) // page_size).cpu())
-    cu_kv_lens = convert_lens_to_indptr(kv_lens.cpu())
-
-    for batch_idx in range(batch_size):
-        seq_start = cu_kv_lens[batch_idx].item()
-        seq_end = cu_kv_lens[batch_idx + 1].item()
-        seq_len = seq_end - seq_start
-
-        page_start = kv_indptr[batch_idx].item()
-        num_pages = kv_indptr[batch_idx + 1].item() - page_start
-
-        # Copy K and V data into pages
-        for page_idx in range(num_pages):
-            global_page_idx = page_start + page_idx
-            token_start = page_idx * page_size
-            token_end = min(token_start + page_size, seq_len)
-            tokens_in_page = token_end - token_start
-
-            # K data
-            kv_data[global_page_idx, 0, :tokens_in_page, :, :] = k_varlen[
-                seq_start + token_start : seq_start + token_end, :, :
-            ]
-
-            # V data
-            kv_data[global_page_idx, 1, :tokens_in_page, :, :] = v_varlen[
-                seq_start + token_start : seq_start + token_end, :, :
-            ]
-
-    return kv_data, kv_indptr, kv_indices
+    out_fp8 = aiter.mha_batch_prefill_func(
+        q_quant,
+        k_cache_quant,
+        v_cache_quant,
+        q_indptr_gpu,
+        kv_indptr_gpu,
+        kv_indices_gpu,
+        int(qo_lens.max().item()),
+        int(kv_lens.max().item()),
+        causal=causal,
+        q_descale=q_descale,
+        k_descale=k_descale,
+        v_descale=v_descale,
+        kv_last_page_lens=kv_last_page_len_gpu,
+    )
+    fp8_threshold = 0.06 if causal and kv_len < qo_len else 0.055
+    if head_dim > 128:
+        fp8_threshold = max(fp8_threshold, 0.06)
+    verify_fp8_output(out_fp8, o_ref, threshold=fp8_threshold)
 
 
+_HD128_BF16_PS128_CASES = [
+    (64, 4, [100], [100], True),
+    (64, 4, [1, 64, 128, 300], [1, 65, 128, 300], True),
+    (64, 4, [257, 512, 700], [400, 1024, 1500], True),
+    (36, 3, [130, 1300], [450, 1300], False),
+]
+
+
+@pytest.mark.parametrize(
+    "num_qo_heads,num_kv_heads,qo_lens,kv_lens,contiguous_kv", _HD128_BF16_PS128_CASES
+)
+def test_batch_prefill_hd128_bf16_page128_asm(
+    num_qo_heads, num_kv_heads, qo_lens, kv_lens, contiguous_kv
+):
+    """LINEAR BF16 hd128 page_size=128 causal asm paged varlen."""
+    if skip_test_if(
+        get_gpu_arch() != "gfx950",
+        "hd128 BF16 page_size=128 asm is gfx950-only",
+    ):
+        return
+    torch.manual_seed(19378)
+    page_size = 128
+    head_dim = 128
+    dtype = torch.bfloat16
+    batch_size = len(qo_lens)
+    qo_lens = torch.tensor(qo_lens, dtype=torch.int32)
+    kv_lens = torch.tensor(kv_lens, dtype=torch.int32)
+    max_qo_len = int(qo_lens.max().item())
+    max_kv_len = int(kv_lens.max().item())
+
+    q_indptr_cpu = convert_lens_to_indptr(qo_lens)
+    q = build_q_tensor_for_test(
+        qo_lens, batch_size, max_qo_len, num_qo_heads, head_dim, dtype, -10, 10, False
+    )
+    kv_cache = build_paged_kv_cache(
+        batch_size,
+        max_kv_len,
+        page_size,
+        num_kv_heads,
+        head_dim,
+        kv_lens,
+        -5,
+        5,
+        dtype,
+        use_uniform=False,
+        contiguous_kv=contiguous_kv,
+    )
+    q_indptr_gpu = q_indptr_cpu.to(0)
+    kv_indptr_gpu = kv_cache["kv_indptr_cpu"].to(0)
+    kv_indices_gpu = kv_cache["kv_indices_cpu"].to(0)
+    kv_last_page_len_gpu = kv_cache["kv_last_page_len_cpu"].to(0)
+    k_cache, v_cache = extract_kv_caches(kv_cache, contiguous_kv)
+    assert k_cache.is_contiguous() == contiguous_kv
+    assert v_cache.is_contiguous() == contiguous_kv
+
+    o_ref = build_reference_output(
+        q,
+        q_indptr_cpu,
+        kv_cache["kv_data_fp32"],
+        kv_cache["kv_indices_cpu"],
+        kv_cache["kv_indptr_cpu"],
+        kv_cache["kv_last_page_len_cpu"],
+        num_kv_heads,
+        head_dim,
+        dtype,
+        causal=True,
+        logits_soft_cap=0.0,
+        return_lse=False,
+    )
+
+    out = aiter.mha_batch_prefill_func(
+        q,
+        k_cache,
+        v_cache,
+        q_indptr_gpu,
+        kv_indptr_gpu,
+        kv_indices_gpu,
+        max_qo_len,
+        max_kv_len,
+        causal=True,
+        kv_last_page_lens=kv_last_page_len_gpu,
+    )
+    rtol, atol = get_tolerances(dtype)
+    assert_output_matches_reference(out, q_indptr_cpu, o_ref, rtol, atol)
+
+
+@pytest.mark.parametrize("table_layout", ["sglang", "vllm"])
+@pytest.mark.parametrize("input_dtype", ["bf16", "fp8"])
 @pytest.mark.parametrize("batch_size", [1, 3])
-@pytest.mark.parametrize("num_qo_heads,num_kv_heads", [(6, 1), (8, 1)])
-@pytest.mark.parametrize("head_dim", [128])
 @pytest.mark.parametrize(
     "qo_len,kv_len",
     [
@@ -1399,138 +1529,228 @@ def varlen_to_paged_kv(k_varlen, v_varlen, kv_lens, page_size=1):
         (4096, 4096),
     ],
 )
+@pytest.mark.parametrize("num_qo_heads,num_kv_heads", [(8, 1), (16, 1)])
+@pytest.mark.parametrize("head_dim", [128, 256])
 @pytest.mark.parametrize("causal", [False, True])
 @pytest.mark.parametrize("logits_soft_cap", [0.0, 30.0])
-def test_batch_prefill_vs_varlen_fp8(
+def test_batch_prefill_linear_vs_vectorized(
+    table_layout,
+    input_dtype,
     batch_size,
+    qo_len,
+    kv_len,
     num_qo_heads,
     num_kv_heads,
     head_dim,
-    qo_len,
-    kv_len,
     causal,
     logits_soft_cap,
 ):
     """
-    Compare FP8 batch_prefill (paged KV) vs FP8 flash_attn_varlen.
-    Both use qr_async pipeline with FP8, should produce identical results.
+    Compare LINEAR vs VECTORIZED layout batch_prefill output.
+
+    Both layouts represent the same logical KV data. Outputs should be
+    consistent regardless of memory layout. Uses a tighter tolerance than
+    the FP32 reference tests to catch layout-specific regressions.
     """
     torch.manual_seed(42)
     dtype = torch.bfloat16
-    quant_dtype = dtypes.fp8
+    is_input_fp8 = input_dtype == dtypes.fp8 or input_dtype == "fp8"
     page_size = 1024
-    k_vector_size = get_vector_size(quant_dtype)
+    k_vector_size = get_vector_size(dtype)
+    k_vector_size_fp8 = get_vector_size(dtypes.fp8)
 
     if skip_test_if(
-        page_size % k_vector_size != 0 or head_dim % k_vector_size != 0,
-        "Vectorized layout requires page/head dim divisible by vector size",
+        should_skip_rocm72_issue(causal, logits_soft_cap),
+        "ROCm 7.2 + gfx950 compiler issue with causal=True + logits_soft_cap=0.0",
     ):
         return
 
-    # Build sequence lengths
+    # Build test tensors
     qo_lens = build_qo_lens(batch_size, qo_len, randomize=batch_size > 1)
     kv_lens = build_kv_lens(batch_size, kv_len, qo_lens, randomize=batch_size > 1)
-    total_q_tokens = qo_lens.sum().item()
-    total_kv_tokens = kv_lens.sum().item()
-    max_qo_len = qo_lens.max().item()
-    max_kv_len = kv_lens.max().item()
-
-    # Create Q, K, V in varlen format
-    q_bf16 = make_scaled_rand(
-        -10, 10, total_q_tokens, num_qo_heads, head_dim, dtype=dtype
-    )
-    k_bf16 = make_scaled_rand(
-        -5, 5, total_kv_tokens, num_kv_heads, head_dim, dtype=dtype
-    )
-    v_bf16 = make_scaled_rand(
-        -5, 5, total_kv_tokens, num_kv_heads, head_dim, dtype=dtype
+    q_indptr_cpu = convert_lens_to_indptr(qo_lens)
+    q = build_q_tensor_for_test(
+        qo_lens,
+        batch_size,
+        qo_len,
+        num_qo_heads,
+        head_dim,
+        dtype,
+        -10,
+        10,
+        is_input_fp8,
     )
 
-    # Quantize to FP8
-    q_fp8, q_descale = per_tensor_quant(q_bf16, quant_dtype=quant_dtype)
-    k_fp8, k_descale = per_tensor_quant(k_bf16, quant_dtype=quant_dtype)
-    v_fp8, v_descale = per_tensor_quant(v_bf16, quant_dtype=quant_dtype)
-
-    cu_seqlens_q = convert_lens_to_indptr(qo_lens).cuda()
-    cu_seqlens_k = convert_lens_to_indptr(kv_lens).cuda()
-
-    # Run flash_attn_varlen FP8
-    out_varlen = aiter.flash_attn_varlen_fp8_pertensor_func(
-        q_fp8,
-        k_fp8,
-        v_fp8,
-        q_descale,
-        k_descale,
-        v_descale,
-        cu_seqlens_q,
-        cu_seqlens_k,
-        max_seqlen_q=max_qo_len,
-        max_seqlen_k=max_kv_len,
-        min_seqlen_q=0,
-        causal=causal,
-        logits_soft_cap=logits_soft_cap,
-        window_size=(-1, -1),
-    )
-
-    # Convert to paged KV cache format
-    kv_data, kv_indptr, kv_indices = varlen_to_paged_kv(
-        k_fp8, v_fp8, kv_lens, page_size=page_size
-    )
-    kv_last_page_len_gpu = ((kv_lens - 1) % page_size + 1).int().to(0)
-    seqlen_k_gpu = kv_lens.to(0).int()
-    max_num_pages_per_seq = (max_kv_len + page_size - 1) // page_size
-
-    # Build block table
-    block_table_cpu = torch.zeros(
-        (batch_size, max_num_pages_per_seq), dtype=torch.int32
-    )
-    for i in range(batch_size):
-        start, end = kv_indptr[i].item(), kv_indptr[i + 1].item()
-        block_table_cpu[i, : (end - start)] = kv_indices[start:end]
-    block_table_gpu = block_table_cpu.to(0)
-
-    # Extract and vectorize K/V from paged format
-    k_cache_raw, v_cache_raw = split_kv_pages(kv_data)
-    k_paged, v_paged = vectorize_kv_cache(
-        k_cache_raw,
-        v_cache_raw,
+    kv_cache = build_paged_kv_cache(
+        batch_size,
+        kv_len,
+        page_size,
         num_kv_heads,
         head_dim,
-        page_size,
-        k_vector_size,
+        kv_lens,
+        None if is_input_fp8 else -5,
+        None if is_input_fp8 else 5,
+        dtype,
+        use_uniform=is_input_fp8,
+        contiguous_kv=True,
     )
 
-    # Run batch_prefill FP8
-    out_batch_prefill = aiter.mha_batch_prefill_func(
-        q_fp8,
-        k_paged,
-        v_paged,
-        cu_seqlens_q,
-        kv_indptr.cuda(),
-        kv_indices.cuda(),
-        max_seqlen_q=max_qo_len,
-        max_seqlen_k=max_kv_len,
-        causal=causal,
-        logits_soft_cap=logits_soft_cap,
-        q_descale=q_descale,
-        k_descale=k_descale,
-        v_descale=v_descale,
-        kv_last_page_lens=kv_last_page_len_gpu,
-        block_table=block_table_gpu,
-        seqlen_k=seqlen_k_gpu,
+    # Move to GPU
+    q_indptr_gpu = q_indptr_cpu.to(0)
+    kv_indptr_gpu = kv_cache["kv_indptr_cpu"].to(0)
+    kv_indices_gpu = kv_cache["kv_indices_cpu"].to(0)
+    kv_last_page_len_gpu = kv_cache["kv_last_page_len_cpu"].to(0)
+    max_qo_len = torch.max(qo_lens).item()
+    max_kv_len = torch.max(kv_lens).item()
+
+    k_cache_ref, v_cache_ref = extract_kv_caches(kv_cache, contiguous_kv=True)
+
+    # Build vLLM block table if needed
+    block_table_gpu = None
+    seqlen_k_gpu = None
+    if table_layout == "vllm":
+        block_table_cpu = build_block_table(
+            kv_cache["kv_indptr_cpu"],
+            kv_cache["kv_indices_cpu"],
+            batch_size,
+            kv_cache["max_num_pages_per_seq"],
+        )
+        block_table_gpu = block_table_cpu.to(0)
+        seqlen_k_gpu = kv_lens.to(0).int()
+
+    if is_input_fp8:
+        q_quant, q_descale = per_tensor_quant(q, quant_dtype=dtypes.fp8)
+        k_cache_quant, k_descale = per_tensor_quant(
+            k_cache_ref.to(dtype), quant_dtype=dtypes.fp8
+        )
+        v_cache_quant, v_descale = per_tensor_quant(
+            v_cache_ref.to(dtype), quant_dtype=dtypes.fp8
+        )
+
+        # LINEAR layout (dispatches V3)
+        k_linear = k_cache_quant.contiguous()
+        v_linear = v_cache_quant.contiguous()
+
+        # VECTORIZED layout (dispatches V2)
+        k_vec, v_vec = vectorize_kv_cache(
+            k_cache_quant,
+            v_cache_quant,
+            num_kv_heads,
+            head_dim,
+            page_size,
+            k_vector_size_fp8,
+        )
+
+        out_linear = run_ck(
+            batch_size,
+            num_kv_heads,
+            q_quant,
+            k_linear,
+            v_linear,
+            q_indptr_gpu,
+            kv_indptr_gpu,
+            kv_indices_gpu,
+            max_qo_len,
+            max_kv_len,
+            causal=causal,
+            logits_soft_cap=logits_soft_cap,
+            q_descale=q_descale,
+            k_descale=k_descale,
+            v_descale=v_descale,
+            kv_last_page_lens=kv_last_page_len_gpu,
+            block_table=block_table_gpu,
+            seqlen_k=seqlen_k_gpu,
+        )
+        out_vec = run_ck(
+            batch_size,
+            num_kv_heads,
+            q_quant,
+            k_vec,
+            v_vec,
+            q_indptr_gpu,
+            kv_indptr_gpu,
+            kv_indices_gpu,
+            max_qo_len,
+            max_kv_len,
+            causal=causal,
+            logits_soft_cap=logits_soft_cap,
+            q_descale=q_descale,
+            k_descale=k_descale,
+            v_descale=v_descale,
+            kv_last_page_lens=kv_last_page_len_gpu,
+            block_table=block_table_gpu,
+            seqlen_k=seqlen_k_gpu,
+        )
+    else:
+        # LINEAR layout (dispatches V3)
+        k_linear, v_linear = apply_kv_layout(
+            k_cache_ref,
+            v_cache_ref,
+            num_kv_heads,
+            head_dim,
+            page_size,
+            k_vector_size,
+            "linear",
+        )
+
+        # VECTORIZED layout (dispatches V2)
+        k_vec, v_vec = apply_kv_layout(
+            k_cache_ref,
+            v_cache_ref,
+            num_kv_heads,
+            head_dim,
+            page_size,
+            k_vector_size,
+            "vectorized",
+        )
+
+        out_linear = run_ck(
+            batch_size,
+            num_kv_heads,
+            q,
+            k_linear,
+            v_linear,
+            q_indptr_gpu,
+            kv_indptr_gpu,
+            kv_indices_gpu,
+            max_qo_len,
+            max_kv_len,
+            causal=causal,
+            logits_soft_cap=logits_soft_cap,
+            kv_last_page_lens=kv_last_page_len_gpu,
+            block_table=block_table_gpu,
+            seqlen_k=seqlen_k_gpu,
+        )
+        out_vec = run_ck(
+            batch_size,
+            num_kv_heads,
+            q,
+            k_vec,
+            v_vec,
+            q_indptr_gpu,
+            kv_indptr_gpu,
+            kv_indices_gpu,
+            max_qo_len,
+            max_kv_len,
+            causal=causal,
+            logits_soft_cap=logits_soft_cap,
+            kv_last_page_lens=kv_last_page_len_gpu,
+            block_table=block_table_gpu,
+            seqlen_k=seqlen_k_gpu,
+        )
+
+    # Sanity checks
+    assert out_linear.abs().max().item() > 1e-6, "LINEAR output is all zeros!"
+    assert out_vec.abs().max().item() > 1e-6, "VECTORIZED output is all zeros!"
+
+    # LINEAR and VECTORIZED should produce consistent results
+    # Same data, same computation, only memory layout differs
+    max_diff = (out_linear - out_vec).abs().max().item()
+    threshold = 0.017
+    assert max_diff < threshold, (
+        f"LINEAR vs VECTORIZED difference too large: "
+        f"{max_diff} (threshold: {threshold})"
     )
-
-    # Sanity check: outputs should not be all zeros
-    assert (
-        out_varlen.abs().max().item() > 1e-6
-    ), "Varlen output is all zeros - kernel may not have launched!"
-    assert (
-        out_batch_prefill.abs().max().item() > 1e-6
-    ), "Batch_prefill output is all zeros - kernel may not have launched!"
-
-    # Should be nearly identical (same pipeline, same computation)
-    rtol, atol = 1e-4, 1e-4
-    torch.testing.assert_close(out_batch_prefill, out_varlen, rtol=rtol, atol=atol)
 
 
 def per_page_quant(tensor, page_size, quant_dtype):
@@ -1546,7 +1766,7 @@ def per_page_quant(tensor, page_size, quant_dtype):
         quantized: quantized tensor [num_pages, page_size, num_heads, head_dim]
         descales: [num_pages, num_heads] per-page descale factors
     """
-    num_pages, ps, num_heads, head_dim = tensor.shape
+    _num_pages, ps, _num_heads, _head_dim = tensor.shape
     assert ps == page_size
 
     # Compute per-page max absolute value
@@ -1689,134 +1909,579 @@ def reference_attention_kv_blockscale(
     return output.to(torch.bfloat16)
 
 
-@pytest.mark.parametrize(
-    "num_blocks,page_size",
-    [
-        (5000, 1024),  # ~10GB KV cache
-        (10000, 1024),  # ~20GB KV cache
-    ],
-)
-@pytest.mark.parametrize("num_kv_heads", [8])
+@pytest.mark.parametrize("batch_size", [1, 4])
+@pytest.mark.parametrize("kv_cache_size_gb", [4.5])
+@pytest.mark.parametrize("page_size", [1, 16, 1024])
+@pytest.mark.parametrize("num_qo_heads,num_kv_heads", [(8, 8), (16, 8)])
 @pytest.mark.parametrize("head_dim", [128])
-@pytest.mark.parametrize("causal", [False])
+@pytest.mark.parametrize("causal", [False, True])
 @pytest.mark.parametrize("input_dtype", ["bf16", "fp8"])
+# scatter_pages=True: adjacent logical tokens map to physically distant pages,
+# stress-testing the paged KV cache addressing when pages span large physical distances.
+@pytest.mark.parametrize("scatter_pages", [False, True])
+@pytest.mark.parametrize("kv_layout", ["linear", "vectorized"])
+# quant_mode: "pertensor" uses single Q/K/V scale (existing behavior);
+# "kv_blockscale" uses per-page K/V scales.
+@pytest.mark.parametrize("quant_mode", ["pertensor", "kv_blockscale"])
 def test_batch_prefill_large_kvcache(
-    num_blocks,
+    batch_size,
+    kv_cache_size_gb,
     page_size,
+    num_qo_heads,
     num_kv_heads,
     head_dim,
     causal,
     input_dtype,
+    scatter_pages,
+    kv_layout,
+    quant_mode,
 ):
     """
     Test that batch prefill produces correct results with large KV caches
-    whose element offsets exceed the INT32_MAX boundary (~4GB for bf16).
+    whose element offsets exceed the INT32_MAX boundary.
+
+    Uses the full KV cache for attention with pages spanning the overflow
+    boundary, and compares kernel output against SDPA reference.
+    For page_size < kN0 (128), this validates the per-tile SRD rebase path.
+
+    Args:
+        batch_size: Number of sequences. >1 partitions the >2GB page pool
+            across batches, exercising the per-sequence SRD rebase path.
+        scatter_pages: If True, interleave page indices so adjacent logical
+            tokens map to physically distant pages (stress-tests rebase).
+        kv_layout: "linear" or "vectorized" KV cache memory layout.
     """
+    # page_size=1 only supports linear layout (3D tensor)
+    if page_size == 1 and kv_layout == "vectorized":
+        pytest.skip("page_size=1 does not support vectorized layout")
+
+    # Skip otherwise so the parametrize matrix doesn't generate dead cells.
+    if quant_mode == "kv_blockscale":
+        if input_dtype != "fp8":
+            pytest.skip("KV_BLOCKSCALE requires fp8 input")
+        if page_size != 1024:
+            pytest.skip("KV_BLOCKSCALE requires page_size=1024")
+
     torch.manual_seed(42)
+    torch.cuda.empty_cache()
 
     is_fp8 = input_dtype == "fp8"
     dtype = torch.bfloat16
-    num_qo_heads = num_kv_heads  # MHA (no GQA) for simplicity
 
-    stride_per_page = page_size * num_kv_heads * head_dim  # elements per page block
+    # Compute num_blocks from target KV cache size
+    elem_size = 1 if is_fp8 else 2  # fp8=1 byte, bf16=2 bytes
+    elements_per_block = page_size * num_kv_heads * head_dim
+    target_bytes = int(kv_cache_size_gb * 1024**3)
+    num_blocks = target_bytes // (elements_per_block * elem_size)
+
+    # Verify this config triggers overflow
+    stride_per_page = elements_per_block
     max_offset = (num_blocks - 1) * stride_per_page
     INT32_MAX = 2**31 - 1
-
     if max_offset <= INT32_MAX:
         pytest.skip(
             f"max_offset {max_offset} doesn't exceed INT32_MAX, not an overflow test"
         )
 
-    # Check available GPU memory -- skip if not enough
+    # Check available GPU memory
     free_mem = torch.cuda.mem_get_info()[0]
-    elem_size = 1 if is_fp8 else 2  # fp8=1 byte, bf16=2 bytes
-    required_mem = 2 * num_blocks * page_size * num_kv_heads * head_dim * elem_size
-    if free_mem < required_mem * 1.1:  # 10% headroom
+    # Per-batch page partition: uniform split, remainder absorbed by the last
+    # sequence to keep all kv_indptr deltas > 0 (zero-length sequences would be
+    # skipped by the kernel's per-batch dispatch and hide any rebase bug).
+    blocks_per_seq = [num_blocks // batch_size] * batch_size
+    blocks_per_seq[-1] += num_blocks % batch_size
+    kv_lens_per_seq = [bps * page_size for bps in blocks_per_seq]
+    max_kv_len_per_seq = max(kv_lens_per_seq)
+    # Causal with attn_mask forces SDPA math backend which materializes
+    # [H_q, qo_len, kv_len] score + mask tensors. Magnitudes empirically chosen:
+    #   non-causal: 1024 -- flash backend, no full score matrix, headroom is large
+    #   causal:      128 -- math backend cliff: 3x [H_q, qo, kv] fp32 buffers must
+    #                      fit alongside K/V cache (kv_len up to ~5GB at this scale)
+    # qo_len is per-batch; total qo tokens = batch_size * qo_len.
+    qo_len = min(128, max_kv_len_per_seq) if causal else min(1024, max_kv_len_per_seq)
+    total_qo_len = batch_size * qo_len
+    # SDPA causal with attn_mask forces math backend: expanded mask + score matrix
+    # + softmax intermediates, each [1, H_q, qo, kv_per_batch] fp32. ~3x overhead.
+    # The per-batch SDPA loop allocates one batch's worth at a time (kv_len
+    # divided by batch_size), then frees before the next iteration.
+    sdpa_causal_mem = (
+        3 * num_qo_heads * qo_len * max_kv_len_per_seq * 4 if causal else 0
+    )
+    # GQA expands K/V from H_kv to H_q heads for SDPA reference
+    gqa_ratio = num_qo_heads // num_kv_heads
+    # Sequential pages reuse K/V directly; scattered need a gathered copy
+    gathered_mem = 2 * num_blocks * elements_per_block * 2 if scatter_pages else 0
+    required_mem = (
+        2 * num_blocks * elements_per_block * 2  # K/V bf16
+        + 2 * num_blocks * elements_per_block * elem_size  # kernel K/V (fp8 or bf16)
+        + gathered_mem
+        + 2 * num_blocks * elements_per_block * 2 * (gqa_ratio - 1)  # GQA K/V expansion
+        + sdpa_causal_mem
+    )
+    if free_mem < required_mem * 1.1:
         pytest.skip(
             f"Not enough GPU memory: need {required_mem / 1e9:.1f}GB, "
             f"have {free_mem / 1e9:.1f}GB"
         )
 
-    # Allocate KV caches in linear layout: [num_blocks, page_size, num_kv_heads, head_dim]
-    k_cache_bf16 = torch.randn(
-        num_blocks, page_size, num_kv_heads, head_dim, device="cuda", dtype=dtype
-    )
-    v_cache_bf16 = torch.randn(
-        num_blocks, page_size, num_kv_heads, head_dim, device="cuda", dtype=dtype
-    )
-
-    if is_fp8:
-        k_cache, k_descale = per_tensor_quant(k_cache_bf16, quant_dtype=dtypes.fp8)
-        v_cache, v_descale = per_tensor_quant(v_cache_bf16, quant_dtype=dtypes.fp8)
+    # Allocate KV caches in bf16
+    # page_size=1 uses 3D linear layout [num_tokens, num_kv_heads, head_dim]
+    # page_size>1 uses 4D paged layout [num_blocks, page_size, num_kv_heads, head_dim]
+    if page_size == 1:
+        kv_shape = (num_blocks, num_kv_heads, head_dim)
     else:
-        k_cache = k_cache_bf16
-        v_cache = v_cache_bf16
+        kv_shape = (num_blocks, page_size, num_kv_heads, head_dim)
 
-    # Test pages that span the overflow boundary
-    qo_len = 1
-    kv_len = page_size  # one full page
-
-    q_bf16 = torch.randn(qo_len, num_qo_heads, head_dim, device="cuda", dtype=dtype)
-    if is_fp8:
-        q, q_descale = per_tensor_quant(q_bf16, quant_dtype=dtypes.fp8)
+    k_cache_bf16 = torch.randn(*kv_shape, device="cuda", dtype=dtype)
+    if scatter_pages:
+        # Use page-dependent V values to detect address wrapping bugs.
+        # With random V, wrong addresses read statistically similar data -> false pass.
+        # With V[page] ? page_index, wrapped addresses (low pages) give ~0 instead of
+        # the correct ~1 for high pages, making the error detectable.
+        page_vals = (
+            torch.arange(num_blocks, device="cuda", dtype=torch.float32) / num_blocks
+        )
+        if page_size == 1:
+            v_cache_bf16 = page_vals.view(-1, 1, 1).expand(*kv_shape).to(dtype)
+        else:
+            v_cache_bf16 = page_vals.view(-1, 1, 1, 1).expand(*kv_shape).to(dtype)
     else:
-        q = q_bf16
-    cu_seqlens_q = torch.tensor([0, qo_len], device="cuda", dtype=torch.int32)
+        v_cache_bf16 = torch.randn(*kv_shape, device="cuda", dtype=dtype)
 
-    # Test at several page indices: before, at, and after the overflow boundary
+    # Query: flat [total_qo_len, H_q, D] layout matching mha_batch_prefill_func
+    # input contract. Per-batch slices recovered via cu_seqlens_q in the loop below.
+    q_bf16 = torch.randn(
+        total_qo_len, num_qo_heads, head_dim, device="cuda", dtype=dtype
+    )
+
+    # Page indices: since the buffer exceeds INT32_MAX elements, these pages
+    # naturally span the overflow boundary.
     overflow_page = INT32_MAX // stride_per_page
-    test_pages = [
-        0,
-        overflow_page - 1,
-        overflow_page,
-        overflow_page + 1,
-        num_blocks - 1,
-    ]
-    test_pages = [p for p in test_pages if 0 <= p < num_blocks]
-    # Remove duplicates while preserving order
-    test_pages = list(dict.fromkeys(test_pages))
 
-    threshold = 0.055 if is_fp8 else 0.01
+    if scatter_pages:
+        # Interleave: [0, N-1, 1, N-2, 2, N-3, ...] so adjacent logical tokens
+        # map to physically distant pages (low <-> high, spanning >2GB gap).
+        lo = torch.arange(0, num_blocks, 2, dtype=torch.int32)
+        hi = torch.arange(num_blocks - 1, -1, -2, dtype=torch.int32)
+        page_indices = torch.zeros(num_blocks, dtype=torch.int32)
+        page_indices[0::2] = lo[: (num_blocks + 1) // 2]
+        page_indices[1::2] = hi[: num_blocks // 2]
+    else:
+        # Sequential: [0, 1, 2, ..., N-1]
+        page_indices = torch.arange(num_blocks, dtype=torch.int32)
 
-    for page_idx in test_pages:
-        offset = page_idx * stride_per_page
-        label = "OVERFLOW" if offset > INT32_MAX else "safe"
+    # --- Step 1: Compute SDPA reference FIRST (while bf16 data is alive) ---
+    # Per-batch loop: each iteration gathers its slice of pages, runs SDPA,
+    # and frees intermediates before the next batch. Keeps peak memory at
+    # one batch's worth (vs. materializing the full multi-batch score tensor).
+    o_ref_list = []
+    page_offset = 0
+    for b in range(batch_size):
+        n_blocks_b = blocks_per_seq[b]
+        page_slice_b = page_indices[page_offset : page_offset + n_blocks_b]
+        page_offset += n_blocks_b
+        kv_len_b = kv_lens_per_seq[b]
 
-        kv_indptr = torch.tensor([0, 1], device="cuda", dtype=torch.int32)
-        kv_page_indices = torch.tensor([page_idx], device="cuda", dtype=torch.int32)
-        kv_last_page_lens = torch.tensor([page_size], device="cuda", dtype=torch.int32)
-
-        extra_kwargs = {}
-        if is_fp8:
-            extra_kwargs = dict(
-                q_descale=q_descale, k_descale=k_descale, v_descale=v_descale
+        # Always gather: even sequential pages need a per-batch slice to keep
+        # the multi-batch SDPA references aligned with the kernel's per-batch
+        # SRD rebase. (For batch_size=1 + sequential, this is just an alias
+        # of the full cache via the index slice.)
+        if page_size == 1:
+            k_ref_b = k_cache_bf16[page_slice_b.long()]
+            v_ref_b = v_cache_bf16[page_slice_b.long()]
+        else:
+            k_ref_b = k_cache_bf16[page_slice_b.long()].reshape(
+                -1, num_kv_heads, head_dim
+            )
+            v_ref_b = v_cache_bf16[page_slice_b.long()].reshape(
+                -1, num_kv_heads, head_dim
             )
 
-        result = aiter.mha_batch_prefill_func(
-            q,
-            k_cache,
-            v_cache,
-            cu_seqlens_q,
-            kv_indptr,
-            kv_page_indices,
-            qo_len,
-            kv_len,
-            causal=causal,
-            kv_last_page_lens=kv_last_page_lens,
-            **extra_kwargs,
-        )
-        out = result[0] if isinstance(result, (list, tuple)) else result
+        q_b = q_bf16[b * qo_len : (b + 1) * qo_len]
 
-        # Reference: direct attention on the original bf16 data
-        k_page = k_cache_bf16[page_idx]  # [page_size, num_kv_heads, head_dim]
-        v_page = v_cache_bf16[page_idx]
-        o_ref = ref_masked_attention(q_bf16, k_page, v_page, causal=causal)
+        # SDPA expects [batch, heads, seq, dim]
+        q_sdpa = q_b.unsqueeze(0).transpose(1, 2)
+        k_sdpa = k_ref_b.unsqueeze(0).transpose(1, 2)
+        v_sdpa = v_ref_b.unsqueeze(0).transpose(1, 2)
+        del k_ref_b, v_ref_b
 
-        max_diff = (out - o_ref).abs().max().item()
-        assert max_diff < threshold, (
-            f"[{input_dtype}] page {page_idx} (offset={offset}, {label}): "
-            f"max_diff={max_diff} exceeds threshold {threshold}"
+        # GQA: manual K/V head expansion (see comment in non-multi-batch
+        # equivalent removed in this commit -- using enable_gqa=True with
+        # causal attn_mask forces SDPA math backend and OOMs for large kv_len).
+        if num_qo_heads != num_kv_heads:
+            ratio = num_qo_heads // num_kv_heads
+            k_sdpa = k_sdpa.repeat_interleave(ratio, dim=1)
+            v_sdpa = v_sdpa.repeat_interleave(ratio, dim=1)
+
+        sdpa_kwargs = {}
+        if causal:
+            # CK batch prefill causal: Q is at the END of the KV context.
+            # Q[i] can see K[j] where j <= (kv_len_b - qo_len) + i.
+            offset = kv_len_b - qo_len
+            row_idx = torch.arange(qo_len, device="cuda").unsqueeze(1)
+            col_idx = torch.arange(kv_len_b, device="cuda").unsqueeze(0)
+            sdpa_kwargs["attn_mask"] = col_idx <= (offset + row_idx)
+
+        o_b = (
+            torch.nn.functional.scaled_dot_product_attention(
+                q_sdpa, k_sdpa, v_sdpa, **sdpa_kwargs
+            )
+            .squeeze(0)
+            .transpose(0, 1)
         )
+        o_ref_list.append(o_b)
+        del q_sdpa, k_sdpa, v_sdpa, sdpa_kwargs
+        torch.cuda.empty_cache()
+
+    o_ref = torch.cat(o_ref_list, dim=0)
+    del o_ref_list
+    torch.cuda.empty_cache()
+
+    # --- Step 2: Prepare kernel inputs (quantize for FP8, free bf16 after) ---
+    if is_fp8:
+        # Q is always per-tensor quantized (both quant modes).
+        q_kernel, q_descale = per_tensor_quant(q_bf16, quant_dtype=dtypes.fp8)
+        if quant_mode == "kv_blockscale":
+            # KV_BLOCKSCALE: per-page K/V scales. Requires 4D paged shape
+            # [num_blocks, page_size, num_kv_heads, head_dim] -- guaranteed by
+            # the page_size=1024 skip above.
+            k_cache_kernel, k_descales = per_page_quant(
+                k_cache_bf16, page_size, dtypes.fp8
+            )
+            v_cache_kernel, v_descales = per_page_quant(
+                v_cache_bf16, page_size, dtypes.fp8
+            )
+            # kv_block_descale: [num_blocks, num_kv_heads, 2] (K in [..,0], V in [..,1])
+            kv_block_descale = torch.stack([k_descales, v_descales], dim=-1)
+            k_descale = v_descale = None
+        else:
+            k_cache_kernel, k_descale = per_tensor_quant(
+                k_cache_bf16, quant_dtype=dtypes.fp8
+            )
+            v_cache_kernel, v_descale = per_tensor_quant(
+                v_cache_bf16, quant_dtype=dtypes.fp8
+            )
+            kv_block_descale = None
+        del k_cache_bf16, v_cache_bf16, q_bf16
+        torch.cuda.empty_cache()
+    else:
+        k_cache_kernel = k_cache_bf16
+        v_cache_kernel = v_cache_bf16
+        q_kernel = q_bf16
+        kv_block_descale = None
+
+    # Apply vectorized layout transformation if needed
+    if kv_layout == "vectorized" and page_size > 1:
+        kv_vector_size = 16 // k_cache_kernel.element_size()
+        k_cache_kernel, v_cache_kernel = apply_kv_layout(
+            k_cache_kernel,
+            v_cache_kernel,
+            num_kv_heads,
+            head_dim,
+            page_size,
+            kv_vector_size,
+            "vectorized",
+        )
+
+    # Multi-batch indptrs: cu_seqlens_q is the cumulative qo offset per batch
+    # (uniform qo_len), kv_indptr is the cumulative page count per batch.
+    cu_seqlens_q = torch.tensor(
+        [0] + [(i + 1) * qo_len for i in range(batch_size)],
+        device="cuda",
+        dtype=torch.int32,
+    )
+    kv_indptr = torch.tensor(
+        [0] + list(itertools.accumulate(blocks_per_seq)),
+        device="cuda",
+        dtype=torch.int32,
+    )
+    # +256 padding is a batch_prefill ABI requirement: the kernel may speculatively
+    # read up to 256 entries past the last valid page index (one bn0=256 tile worth)
+    # before the bounds check kicks in. Padding with 0 keeps reads in-bounds; the
+    # values are masked out by causal/length logic and never affect the output.
+    kv_page_indices = torch.nn.functional.pad(page_indices, (0, 256), value=0).to(
+        "cuda"
+    )
+    kv_last_page_lens = torch.tensor(
+        [page_size] * batch_size, device="cuda", dtype=torch.int32
+    )
+
+    # --- Step 3: Run CK kernel ---
+    extra_kwargs = {}
+    if is_fp8:
+        if quant_mode == "kv_blockscale":
+            extra_kwargs = {
+                "q_descale": q_descale,
+                "kv_block_descale": kv_block_descale,
+            }
+        else:
+            extra_kwargs = {
+                "q_descale": q_descale,
+                "k_descale": k_descale,
+                "v_descale": v_descale,
+            }
+
+    result = aiter.mha_batch_prefill_func(
+        q_kernel,
+        k_cache_kernel,
+        v_cache_kernel,
+        cu_seqlens_q,
+        kv_indptr,
+        kv_page_indices,
+        qo_len,
+        max_kv_len_per_seq,
+        causal=causal,
+        kv_last_page_lens=kv_last_page_lens,
+        **extra_kwargs,
+    )
+    # Synchronize immediately to catch async GPU faults from CK kernel before
+    # they cascade. Without this sync, an async fault can surface inside the
+    # next test's torch.cuda.empty_cache() (or any other CUDA call), causing
+    # the failure to be misattributed to that unrelated test -- and on bad
+    # faults the cascade can trigger a GPU reset that wipes out subsequent
+    # test results too.
+    torch.cuda.synchronize()
+    out = result[0] if isinstance(result, (list, tuple)) else result
+
+    # Compare kernel output vs SDPA reference
+    if is_fp8:
+        verify_fp8_output(out, o_ref, threshold=0.055)
+    else:
+        rtol, atol = get_tolerances(dtype)
+        torch.testing.assert_close(
+            out,
+            o_ref,
+            rtol=rtol,
+            atol=atol,
+            msg=lambda msg: (
+                f"[{input_dtype}] batch_size={batch_size} "
+                f"page_size={page_size} num_pages={num_blocks} "
+                f"(overflow at page {overflow_page}): {msg}"
+            ),
+        )
+
+
+# Targeted boundary detector. Companion to test_batch_prefill_large_kvcache:
+# the latter exercises *correctness under stress* with 4M-token sequences,
+# but those long sequences dilute single-page-corruption bugs below the
+# threshold (one bad page contributes ~2e-4 to attention output).
+# This test picks exactly 2 contiguous pages at byte-offset boundaries
+# (factor*overflow_page) so kv_len=2048 and ALL attention math runs through
+# the suspect pages -- wrong reads produce max_diff well above threshold.
+@pytest.mark.parametrize("input_dtype", ["bf16", "fp8"])
+@pytest.mark.parametrize("quant_mode", ["pertensor", "kv_blockscale"])
+@pytest.mark.parametrize("page_offset_factor", [1, 2])
+@pytest.mark.parametrize("causal", [False, True])
+def test_batch_prefill_4gb_boundary_targeted(
+    input_dtype, quant_mode, page_offset_factor, causal
+):
+    """Targeted 2-page boundary probe for >4GB KV cache offset bugs.
+
+    Args:
+        input_dtype:
+            "bf16", "fp8"
+        quant_mode (only meaningful for fp8; bf16 ignores and skips kv_blockscale):
+            "pertensor"
+            "kv_blockscale"
+        page_offset_factor:
+            1 - first page at overflow_page boundary (byte offset = 2^31)
+            2 - first page at 2x overflow boundary (byte offset = 2^32 exactly,
+                int32-wrap-to-zero edge)
+        causal: standard causal attention toggle.
+    """
+
+    # bf16 has no descale -> quant_mode is meaningless. Run only the pertensor
+    # combo to avoid duplicated bf16 runs across the matrix.
+    if input_dtype == "bf16" and quant_mode == "kv_blockscale":
+        pytest.skip("bf16 has no quant_mode (no descale); pertensor combo covers bf16")
+
+    # Skip the known ROCm 7.2 + gfx950 compiler bug: causal=True + logits_soft_cap=0.0
+    # produces wrong output for bf16 + multi-Q (qo>=2) due to SGPR spill in the
+    # generated kernel. Cross-validated on gfx942 (MI308X, same ROCm 7.2.26015):
+    # gfx942 PASSES with max_diff=0.001 vs gfx950 FAILS with max_diff=0.05-1.78.
+    # Same skip rule used by 5 other batch_prefill tests in this file.
+    # Logits soft cap is 0.0 by default in this targeted boundary test.
+    if should_skip_rocm72_issue(causal, logits_soft_cap=0.0):
+        pytest.skip(
+            "ROCm 7.2 + gfx950 compiler bug (SGPR spill) with causal=True + "
+            "logits_soft_cap=0.0; cross-validated PASS on gfx942 with same source"
+        )
+
+    torch.manual_seed(42)
+    torch.cuda.empty_cache()
+
+    is_fp8 = input_dtype == "fp8"
+    elem_size = 1 if is_fp8 else 2  # fp8=1B, bf16=2B
+
+    # bf16/PERTENSOR share the shape for parity / direct dispatch comparison.
+    num_blocks = 5000
+    page_size = 1024
+    num_kv_heads = 8
+    num_qo_heads = 8
+    head_dim = 128
+    qo_len = 128
+
+    # bytes_per_page = page_size x num_kv_heads x head_dim x elem_size.
+    # overflow_page = first page index where byte_offset >= 2^31.
+    # fp8: 1MB/page -> overflow_page=2048. bf16: 2MB/page -> overflow_page=1024.
+    bytes_per_page = page_size * num_kv_heads * head_dim * elem_size
+    overflow_page = (2**31) // bytes_per_page
+
+    vh_start = overflow_page * page_offset_factor
+    if vh_start + 2 > num_blocks:
+        pytest.skip(
+            f"page_offset_factor={page_offset_factor} -> vh_start={vh_start} "
+            f"out of range for num_blocks={num_blocks}"
+        )
+
+    # Memory budget check.
+    # bf16: 2x bf16 KV (10GB each = 20GB total, kept for kernel + reference).
+    # fp8:  bf16 source (2x10GB) + fp8 quantized (2x5GB) at peak = 30GB peak.
+    free_mem = torch.cuda.mem_get_info()[0]
+    bf16_kv_bytes = num_blocks * page_size * num_kv_heads * head_dim * 2  # per K or V
+    if is_fp8:
+        # peak: bf16 source (2x) + fp8 quantized (2x) before del bf16
+        required_mem = 2 * bf16_kv_bytes + 2 * (bf16_kv_bytes // 2)  # bf16+fp8
+    else:
+        required_mem = 2 * bf16_kv_bytes  # K+V bf16
+    if free_mem < required_mem * 1.2:
+        pytest.skip(
+            f"Not enough GPU memory: need {required_mem / 1e9:.1f}GB, "
+            f"have {free_mem / 1e9:.1f}GB"
+        )
+
+    device = "cuda"
+    dtype = torch.bfloat16
+    quant_dtype = dtypes.fp8
+
+    # Allocate bf16 source (always -- kept alive for fp8 dequant reference too)
+    k_bf16 = torch.randn(
+        num_blocks, page_size, num_kv_heads, head_dim, device=device, dtype=dtype
+    )
+    v_bf16 = torch.randn(
+        num_blocks, page_size, num_kv_heads, head_dim, device=device, dtype=dtype
+    )
+    q_bf16 = torch.randn(qo_len, num_qo_heads, head_dim, device=device, dtype=dtype)
+
+    # Build kernel inputs. bf16: pass tensors as-is. fp8: quantize per quant_mode.
+    if is_fp8:
+        if quant_mode == "kv_blockscale":
+            k_kernel, k_descales = per_page_quant(k_bf16, page_size, quant_dtype)
+            v_kernel, v_descales = per_page_quant(v_bf16, page_size, quant_dtype)
+            kv_block_descale = torch.stack([k_descales, v_descales], dim=-1)
+            k_descale = v_descale = None
+        else:  # pertensor
+            k_kernel, k_descale = per_tensor_quant(k_bf16, quant_dtype=quant_dtype)
+            v_kernel, v_descale = per_tensor_quant(v_bf16, quant_dtype=quant_dtype)
+            kv_block_descale = None
+        q_kernel, q_descale = per_tensor_quant(q_bf16, quant_dtype=quant_dtype)
+        del k_bf16, v_bf16, q_bf16
+        torch.cuda.empty_cache()
+    else:
+        k_kernel = k_bf16
+        v_kernel = v_bf16
+        q_kernel = q_bf16
+
+    # Page table: single batch, 2 pages [vh_start, vh_start+1]
+    page_indices = [vh_start, vh_start + 1]
+    kv_len = page_size * 2  # 2048 tokens -- short enough to avoid dilution
+
+    cu_seqlens_q = torch.tensor([0, qo_len], dtype=torch.int32, device=device)
+    kv_indptr = torch.tensor([0, 2], dtype=torch.int32, device=device)
+    # Kernel ABI: pad page_indices buffer to avoid OOB speculative reads.
+    kv_page_indices = torch.nn.functional.pad(
+        torch.tensor(page_indices, dtype=torch.int32), (0, 256), value=0
+    ).to(device)
+    kv_last_page_lens = torch.tensor([page_size], dtype=torch.int32, device=device)
+
+    # Reference: gather the 2 selected pages and compute SDPA in float32.
+    # For fp8: dequantize first (mirrors what the kernel does internally).
+    # For bf16: use raw page data directly.
+    if is_fp8:
+        q_for_ref = q_kernel.float() * q_descale.item()
+    else:
+        q_for_ref = q_kernel.float()
+    k_ref_pages, v_ref_pages = [], []
+    for pidx in page_indices:
+        if is_fp8:
+            if quant_mode == "kv_blockscale":
+                k_page = k_kernel[pidx].float() * k_descales[pidx].unsqueeze(
+                    0
+                ).unsqueeze(-1)
+                v_page = v_kernel[pidx].float() * v_descales[pidx].unsqueeze(
+                    0
+                ).unsqueeze(-1)
+            else:
+                k_page = k_kernel[pidx].float() * k_descale.item()
+                v_page = v_kernel[pidx].float() * v_descale.item()
+        else:
+            k_page = k_kernel[pidx].float()
+            v_page = v_kernel[pidx].float()
+        k_ref_pages.append(k_page)
+        v_ref_pages.append(v_page)
+
+    k_ref = torch.cat(k_ref_pages, dim=0)  # [2048, 8, 128]
+    v_ref = torch.cat(v_ref_pages, dim=0)
+
+    # Use PyTorch SDPA with explicit attn_mask -- same approach as
+    # test_batch_prefill_large_kvcache. Manual softmax + torch.triu produces
+    # subtle numerical differences from SDPA on small kv_len (off-by-one in the
+    # boundary region), which would falsely fail the causal cases here even
+    # though the kernel and the SDPA reference agree.
+    # SDPA expects [B, H, S, D]; reshape from [S, H, D] -> [1, H, S, D].
+    q_sdpa = q_for_ref.unsqueeze(0).transpose(1, 2)
+    k_sdpa = k_ref.unsqueeze(0).transpose(1, 2)
+    v_sdpa = v_ref.unsqueeze(0).transpose(1, 2)
+    sdpa_kwargs = {}
+    if causal:
+        # CK batch prefill causal: Q is at the END of the KV context.
+        # Q[i] sees K[j] when j <= (kv_len - qo_len) + i.
+        sq = q_for_ref.shape[0]
+        sk = k_ref.shape[0]
+        offset = sk - sq
+        row_idx = torch.arange(sq, device=device).unsqueeze(1)
+        col_idx = torch.arange(sk, device=device).unsqueeze(0)
+        sdpa_kwargs["attn_mask"] = col_idx <= (offset + row_idx)
+    o_b = torch.nn.functional.scaled_dot_product_attention(
+        q_sdpa, k_sdpa, v_sdpa, **sdpa_kwargs
+    )
+    o_ref = o_b.transpose(1, 2).squeeze(0).to(torch.bfloat16)  # [S, H, D]
+
+    # Build descale kwargs for kernel call (bf16 has none).
+    extra_kwargs = {}
+    if is_fp8:
+        if quant_mode == "kv_blockscale":
+            extra_kwargs = {
+                "q_descale": q_descale,
+                "kv_block_descale": kv_block_descale,
+            }
+        else:
+            extra_kwargs = {
+                "q_descale": q_descale,
+                "k_descale": k_descale,
+                "v_descale": v_descale,
+            }
+
+    out = aiter.mha_batch_prefill_func(
+        q_kernel,
+        k_kernel,
+        v_kernel,
+        cu_seqlens_q,
+        kv_indptr,
+        kv_page_indices,
+        max_seqlen_q=qo_len,
+        max_seqlen_k=kv_len,
+        causal=causal,
+        kv_last_page_lens=kv_last_page_lens,
+        **extra_kwargs,
+    )
+    torch.cuda.synchronize()  # surface async faults before the next test masks them
+
+    if is_fp8:
+        verify_fp8_output(out.float(), o_ref.float(), threshold=0.055)
+    else:
+        rtol, atol = get_tolerances(dtype)
+        torch.testing.assert_close(out, o_ref, rtol=rtol, atol=atol)
 
 
 @pytest.mark.parametrize("batch_size", [1, 4])
@@ -1890,19 +2555,12 @@ def run_batch_prefill_kv_blockscale(
 
     quant_dtype = dtypes.fp8
     # KV_BLOCKSCALE only supports page_size=1024
-    if page_size != 1024:
-        if skip_test_if(
-            True, f"KV_BLOCKSCALE only supports page_size=1024, got {page_size}"
-        ):
-            return {"status": "skipped"}
-
-    k_vector_size = get_vector_size(quant_dtype)
-
-    if skip_test_if(
-        causal and kv_len < qo_len,
-        "kv_len < qo_len is not allowed if causal=True",
+    if page_size != 1024 and skip_test_if(
+        True, f"KV_BLOCKSCALE only supports page_size=1024, got {page_size}"
     ):
         return {"status": "skipped"}
+
+    k_vector_size = get_vector_size(quant_dtype)
 
     if skip_test_if(
         should_skip_rocm72_issue(causal, logits_soft_cap),
@@ -2095,6 +2753,264 @@ def run_batch_prefill_kv_blockscale(
     return profile_result
 
 
+# mha_batch_prefill_func runs a FlyDSL kernel on gfx950 for bf16/fp16 and fp8 per-tensor
+# linear KV with the SGLang page table, at these head dims (aiter/ops/flydsl/fmha_kernels.py,
+# flydsl_mha_batch_prefill). (num_qo_heads, num_kv_heads): MHA and GQA 4; 32 heads give
+# enough 128-row blocks (3 batches of seqlen 1024) for the 128-row kernel at head dim <= 128.
+_FLYDSL_BATCH_PREFILL_HEAD_DIMS = (64, 128, 256)
+_FLYDSL_BATCH_PREFILL_HEADS = ((8, 8), (8, 2), (32, 8))
+_FLYDSL_BATCH_PREFILL_QUANTS = ("none", "pertensor")
+
+
+@contextlib.contextmanager
+def _env_var(name, value):
+    old = os.environ.get(name)
+    os.environ[name] = value
+    try:
+        yield
+    finally:
+        if old is None:
+            os.environ.pop(name, None)
+        else:
+            os.environ[name] = old
+
+
+@contextlib.contextmanager
+def _count_flydsl_batch_prefill():
+    """Count the calls the FlyDSL gate serves; mha_batch_prefill_func looks it up per call."""
+    from aiter.ops.flydsl import fmha_kernels
+
+    orig = fmha_kernels.flydsl_mha_batch_prefill
+    served = [0]
+
+    def spy(*args, **kwargs):
+        out = orig(*args, **kwargs)
+        served[0] += out is not None
+        return out
+
+    fmha_kernels.flydsl_mha_batch_prefill = spy
+    try:
+        yield served
+    finally:
+        fmha_kernels.flydsl_mha_batch_prefill = orig
+
+
+@benchmark()
+def test_batch_prefill_flydsl(
+    batch_size,
+    qo_len,
+    kv_len,
+    page_size,
+    num_qo_heads,
+    num_kv_heads,
+    head_dim,
+    causal,
+    logits_soft_cap,
+    dtype,
+    quant,
+    return_lse,
+):
+    """FlyDSL (the gfx950 default) and CK (AITER_DISABLE_FLYDSL_BATCH_PREFILL=1) on the call
+    SGLang makes: linear KV ([slots, Hk, D] at page 1), shuffled pages, SGLang 1D table,
+    per-sequence lengths, and the soft cap Grok uses (30). quant="pertensor" quantizes Q, K and V to fp8 with one descale
+    each (dtype is the bf16 output's) and grades against the dequantized inputs. Each
+    candidate must have run its own backend."""
+    torch.manual_seed(19378)
+    qo_lens = build_qo_lens(batch_size, qo_len)
+    kv_lens = build_kv_lens(batch_size, kv_len, qo_lens)
+    q_indptr_cpu = convert_lens_to_indptr(qo_lens)
+    q = build_q_tensor(int(q_indptr_cpu[-1]), num_qo_heads, head_dim, dtype, -10, 10)
+    if logits_soft_cap > 0:
+        # These inputs give scaled scores below 12; at 4x Q they reach about 50 and the
+        # cap bends them hard, so that an ignored cap fails fp8's tolerance too.
+        q = q * 4
+    kv = build_paged_kv_cache(
+        batch_size, kv_len, page_size, num_kv_heads, head_dim, kv_lens, -5, 5, dtype
+    )
+    kv_data, q_ref, kv_ref, ref_dtype = kv["kv_data"], q, kv["kv_data_fp32"], dtype
+    kwargs = {
+        "causal": causal,
+        "logits_soft_cap": logits_soft_cap,
+        "kv_last_page_lens": kv["kv_last_page_len_cpu"].cuda(),
+        "return_lse": return_lse,
+    }
+    if quant == "pertensor":
+        # V at half of K's range, so that swapped K and V descales show.
+        kv_ref = kv_ref * torch.tensor([1.0, 0.5], device="cuda").view(1, 2, 1, 1, 1)
+        fp8_max = torch.finfo(dtypes.fp8).max
+        q_descale = (q.abs().amax().float() / fp8_max).reshape(1)
+        kv_descale = kv_ref.abs().amax(dim=(0, 2, 3, 4)) / fp8_max  # (k, v)
+        q = (q.float() / q_descale).to(dtypes.fp8)
+        kv_data = (kv_ref / kv_descale.view(1, 2, 1, 1, 1)).to(dtypes.fp8)
+        q_ref = q.float() * q_descale
+        kv_ref = kv_data.float() * kv_descale.view(1, 2, 1, 1, 1)
+        ref_dtype = torch.float32
+        kwargs.update(
+            q_descale=q_descale, k_descale=kv_descale[:1], v_descale=kv_descale[1:]
+        )
+    k_cache, v_cache = split_kv_pages(kv_data)
+    if page_size == 1:
+        k_cache, v_cache = k_cache.squeeze(1), v_cache.squeeze(1)
+    ref = build_reference_output(
+        q_ref,
+        q_indptr_cpu,
+        kv_ref,
+        kv["kv_indices_cpu"],
+        kv["kv_indptr_cpu"],
+        kv["kv_last_page_len_cpu"],
+        num_kv_heads,
+        head_dim,
+        ref_dtype,
+        causal,
+        logits_soft_cap,
+        return_lse=return_lse,
+    )
+    o_ref, lse_ref = ref if return_lse else (ref, None)
+    args = (
+        q,
+        k_cache,
+        v_cache,
+        q_indptr_cpu.cuda(),
+        kv["kv_indptr_cpu"].cuda(),
+        kv["kv_indices_cpu"].cuda(),
+        int(qo_lens.max()),
+        int(kv_lens.max()),
+    )
+
+    total_flops = sum(
+        flops(1, sq, sk, head_dim, head_dim, num_qo_heads, num_kv_heads, causal)
+        for sq, sk in zip(qo_lens.tolist(), kv_lens.tolist())
+    )
+    # Q in, O out, and the K/V rows the sequences use.
+    total_bytes = (
+        q.numel() * (q.element_size() + dtype.itemsize)
+        + 2 * int(kv_lens.sum()) * num_kv_heads * head_dim * q.element_size()
+    )
+
+    # fp8: P is rounded to e4m3 (relative error up to 2**-4) before the PV product, as in
+    # CK, while the reference keeps it in fp32.
+    rtol, atol = (6e-2, 6e-2) if quant == "pertensor" else get_tolerances(dtype)
+    candidates = {"flydsl": "0", "ck": "1"}
+    # CK is no candidate where it fails on gfx950 with HIP 7.15: its page-16 causal kernel
+    # gives intermittent wrong output (should_skip_rocm72_issue matches ROCm 7.2 only), and
+    # its hd64 kernel can raise a GPU memory access fault at every page size (page 16 at
+    # seqlen 1024, page 1 at seqlen 4096, intermittently page 1024 causal bf16 MHA in CI;
+    # bf16 and fp16, MHA and GQA). The fault kills the process, so the whole file fails.
+    # CK builds no fp8 kernel with the LSE.
+    if (
+        (page_size == 16 and causal)
+        or head_dim == 64
+        or (quant == "pertensor" and return_lse)
+    ):
+        del candidates["ck"]
+    ret = {"gfx": get_gfx_runtime()}
+    for name, disable in candidates.items():
+        with (
+            _env_var("AITER_DISABLE_FLYDSL_BATCH_PREFILL", disable),
+            _count_flydsl_batch_prefill() as served,
+        ):
+            res, us = run_perftest(aiter.mha_batch_prefill_func, *args, **kwargs)
+        out, lse = res if return_lse else (res, None)
+        assert (served[0] > 0) == (
+            name == "flydsl"
+        ), f"{name}: the FlyDSL kernel served {served[0]} calls"
+        assert out.dtype == dtype, f"{name}: output dtype {out.dtype}"
+        err = checkAllclose(
+            o_ref.to(dtypes.fp32),
+            out.to(dtypes.fp32),
+            rtol=rtol,
+            atol=atol,
+            msg=f"{name}: batch prefill",
+        )
+        assert err == 0, f"{name}: {err:.2%} of elements outside rtol/atol"
+        if return_lse:
+            # [Hq, total_q] natural-log LSE of the scaled scores.
+            lse_err = checkAllclose(
+                lse_ref, lse, rtol=1e-3, atol=1e-3, msg=f"{name}: batch prefill LSE"
+            )
+            assert lse_err == 0, f"{name}: {lse_err:.2%} of LSE values off"
+        ret[f"{name} us"] = us
+        ret[f"{name} TFLOPS"] = total_flops / us / 1e6
+        ret[f"{name} TB/s"] = total_bytes / us / 1e6
+        ret[f"{name} err"] = err
+    return ret
+
+
+def test_batch_prefill_flydsl_gate():
+    """The configurations the FlyDSL gate hands back to the ASM / CK path."""
+    from aiter.ops.flydsl.fmha_kernels import flydsl_mha_batch_prefill
+
+    torch.manual_seed(0)
+    hq, hk, d, sq, sk = 8, 2, 128, 256, 512
+    q = torch.randn(sq, hq, d, dtype=torch.bfloat16, device="cuda")
+    k = torch.randn(sk, hk, d, dtype=torch.bfloat16, device="cuda")
+    v = torch.randn_like(k)
+    cu_q = torch.tensor([0, sq], dtype=torch.int32, device="cuda")
+    indptr = torch.tensor([0, sk], dtype=torch.int32, device="cuda")
+    indices = torch.randperm(sk, device="cuda").int()
+
+    def gate(q=q, k=k, v=v, indptr=indptr, indices=indices, max_k=sk, **kw):
+        kw = {"softmax_scale": d**-0.5, "causal": True, **kw}
+        return flydsl_mha_batch_prefill(q, k, v, cu_q, indptr, indices, sq, max_k, **kw)
+
+    page128 = {
+        "k": k.view(sk // 128, 128, hk, d),
+        "v": v.view(sk // 128, 128, hk, d),
+        "indptr": torch.tensor([0, sk // 128], dtype=torch.int32, device="cuda"),
+        "indices": torch.arange(sk // 128, dtype=torch.int32, device="cuda"),
+        "kv_last_page_lens": torch.tensor([128], dtype=torch.int32, device="cuda"),
+    }
+    one = torch.ones(1, device="cuda")
+    q8, k8 = q.to(dtypes.fp8), k.to(dtypes.fp8)
+    fp8 = {"q": q8, "k": k8, "v": k8, "q_descale": one, "k_descale": one}
+    # fp8 hd256 page 64 with a power-of-two GQA ratio: the C++ dispatch's ASM kernel.
+    asm_fp8 = {
+        "q": torch.randn(sq, hq, 256, device="cuda").to(dtypes.fp8),
+        "k": torch.randn(sk // 64, 64, hk, 256, device="cuda").to(dtypes.fp8),
+        "indptr": torch.tensor([0, sk // 64], dtype=torch.int32, device="cuda"),
+        "indices": torch.arange(sk // 64, dtype=torch.int32, device="cuda"),
+        "kv_last_page_lens": torch.tensor([64], dtype=torch.int32, device="cuda"),
+        "q_descale": one,
+        "k_descale": one,
+        "v_descale": one,
+    }
+    asm_fp8["v"] = asm_fp8["k"]
+    assert gate() is not None, "the FlyDSL gate declined a supported call"
+    _, lse = gate(return_lse=True)
+    assert lse.shape == (hq, sq) and lse.dtype == torch.float32
+    # The ASM kernel has no LSE.
+    assert gate(return_lse=True, **page128) is not None
+    assert gate(v_descale=one, **fp8).dtype == torch.bfloat16
+    # The ASM kernels have no soft cap.
+    assert gate(logits_soft_cap=30.0, **page128) is not None
+    assert gate(logits_soft_cap=30.0, **asm_fp8) is not None
+    declined = {
+        "sink": gate(sink_size=4),
+        "window": gate(window_size=(64, -1)),
+        "descales with bf16": gate(q_descale=one, k_descale=one, v_descale=one),
+        "fp8 without v descale": gate(**fp8),
+        "fp8 kv_block_descale": gate(
+            q=q8, k=k8, v=k8, q_descale=one, kv_block_descale=one.expand(sk, hk, 2)
+        ),
+        "asm fp8 hd256 page 64": gate(**asm_fp8),
+        "vllm block table": gate(block_table=indptr.view(1, -1)),
+        # Every workgroup reads one page id before it checks its length.
+        "empty page table": gate(
+            indptr=torch.zeros(2, dtype=torch.int32, device="cuda"),
+            indices=indices[:0],
+            max_k=0,
+        ),
+        # The C++ dispatch serves bf16 hd128 page-128 causal with its ASM kernel.
+        "asm page 128": gate(**page128),
+    }
+    with _env_var("AITER_DISABLE_FLYDSL_BATCH_PREFILL", "1"):
+        declined["disabled by env"] = gate()
+    with _env_var("CK_TILE_ATTENTION_LOGITS_SOFT_CAP_DEFAULT", "1"):
+        declined["softsign soft cap"] = gate(logits_soft_cap=30.0)
+    served = [name for name, out in declined.items() if out is not None]
+    assert not served, f"the FlyDSL gate served unsupported calls: {served}"
+
+
 parser = argparse.ArgumentParser(
     formatter_class=argparse.RawTextHelpFormatter,
     description="config input of test",
@@ -2143,7 +3059,7 @@ parser.add_argument(
     "--pagesize",
     type=int,
     const=None,
-    choices=[1, 16, 1024],
+    choices=[1, 16, 64, 1024],
     default=[1, 16, 1024],
     nargs="*",
     help="""page size.
@@ -2212,6 +3128,16 @@ parser.add_argument(
     e.g.: --quant_method pertensor kv_blockscale""",
 )
 parser.add_argument(
+    "--head_dim",
+    type=int,
+    const=None,
+    choices=[128, 256],
+    default=[128, 256],
+    nargs="*",
+    help="""head dimension.
+    e.g.: --head_dim 128 256""",
+)
+parser.add_argument(
     "--profile",
     action="store_true",
     help="Enable profiling mode",
@@ -2241,6 +3167,7 @@ if __name__ == "__main__":
         quant_method,
         contiguous_kv,
         return_lse,
+        head_dim,
     ) in itertools.product(
         args.pagesize,
         args.causal,
@@ -2252,6 +3179,7 @@ if __name__ == "__main__":
         args.quant_method,
         [True, False],  # contiguous_kv
         args.return_lse,
+        args.head_dim,
     ):
         # Validate quant_method and input_dtype combinations:
         # - fp16/bf16 must use quant_method="none"
@@ -2276,7 +3204,7 @@ if __name__ == "__main__":
                 page_size=page_size,
                 num_qo_heads=args.headq,
                 num_kv_heads=args.headk,
-                head_dim=128,
+                head_dim=head_dim,
                 causal=causal,
                 logits_soft_cap=logits_soft_cap,
                 dtype=dtype,
@@ -2295,7 +3223,7 @@ if __name__ == "__main__":
                 page_size=page_size,
                 num_qo_heads=args.headq,
                 num_kv_heads=args.headk,
-                head_dim=128,
+                head_dim=head_dim,
                 causal=causal,
                 logits_soft_cap=logits_soft_cap,
                 dtype=dtype,
@@ -2317,7 +3245,7 @@ if __name__ == "__main__":
             "page_sz": page_size,
             "h_q": args.headq,
             "h_kv": args.headk,
-            "hdim": 128,
+            "hdim": head_dim,
             "input_dtype": input_dtype,
             "quant_method": quant_method if input_dtype == "fp8" else "-",
             "kv_layout": kv_layout,
@@ -2349,3 +3277,1137 @@ if __name__ == "__main__":
     total = len(collected)
     print(f"\nTotal: {total}, Passed: {passed}, Skipped: {skipped}")
     print("=" * 100)
+
+
+# =============================================================================
+# StreamLLM Sink Token Tests
+# =============================================================================
+
+
+def ref_masked_attention_with_sink(
+    query,
+    key,
+    value,
+    window_left,
+    sink_size,
+    sink_ptr_value,
+    window_right=0,
+):
+    """
+    Reference attention with StreamLLM sink semantics.
+
+    Args:
+        query:          [seqlen_q, num_heads, head_dim]
+        key:            [seqlen_k, num_heads, head_dim]
+        value:          [seqlen_k, num_heads, head_dim]
+        window_left:    left window size (-1 = infinite)
+        window_right:   right window size (-1 = infinite, 0 = causal)
+        sink_size:      number of KV tokens at start always attended
+        sink_ptr_value: per-head float tensor [num_heads] or None.
+                        When not None, a virtual sink token with this scaled
+                        logit is appended to the attention matrix (it steals
+                        probability mass but has no V contribution).
+
+    Valid KV range for query at absolute position abs_q = seqlen_k - seqlen_q + i_q:
+        k < sink_size   (sink region, always valid)
+        OR
+        abs_q - window_left <= k <= abs_q + window_right
+        (negative window bounds are unlimited)
+    """
+    head_dim = query.shape[2]
+    seqlen_q = query.shape[0]
+    seqlen_k = key.shape[0]
+    num_heads = query.shape[1]
+    scale = 1.0 / math.sqrt(head_dim)
+
+    # [num_heads, seqlen_q, seqlen_k]
+    attn = scale * torch.einsum("qhd,khd->hqk", query.float(), key.float())
+
+    # Build mask vectorized to avoid per-element GPU synchronization
+    # i_q: [seqlen_q, 1], i_k: [1, seqlen_k]
+    i_q = torch.arange(seqlen_q, device=query.device).unsqueeze(1)  # [sq, 1]
+    i_k = torch.arange(seqlen_k, device=query.device).unsqueeze(0)  # [1, sk]
+    abs_q = seqlen_k - seqlen_q + i_q  # [sq, 1]
+    k_end = seqlen_k - 1 if window_right < 0 else abs_q + window_right
+    if window_left < 0:
+        k_start_window = torch.zeros_like(abs_q)
+    else:
+        k_start_window = torch.clamp(abs_q - window_left, min=sink_size)
+    is_sink = i_k < sink_size  # [1, sk]
+    is_window = (i_k >= k_start_window) & (i_k <= k_end)  # [sq, sk]
+    valid = is_sink | is_window  # [sq, sk]
+    # attn: [H, sq, sk] -- broadcast mask over heads
+    attn.masked_fill_(~valid.unsqueeze(0), float("-inf"))
+
+    if sink_ptr_value is not None:
+        # Append virtual sink token column: logit = sink_ptr_value[h] (scaled space)
+        # Shape: [num_heads, seqlen_q, 1]
+        virt = sink_ptr_value.float().view(num_heads, 1, 1).expand(-1, seqlen_q, 1)
+        attn_ext = torch.cat([attn, virt], dim=-1)  # [H, sq, sk+1]
+        P_ext = torch.softmax(attn_ext, dim=-1)
+        P = P_ext[:, :, :seqlen_k]  # drop virtual column (V contribution = 0)
+    else:
+        P = torch.softmax(attn, dim=-1)
+
+    out = torch.einsum("hqk,khd->qhd", P, value.float())
+    return out.to(query.dtype)
+
+
+def run_batch_prefill_sink(
+    batch_size,
+    qo_len,
+    kv_len,
+    page_size,
+    num_qo_heads,
+    num_kv_heads,
+    head_dim,
+    window_left,
+    sink_size,
+    sink_ptr_value,
+    dtype,
+    seed,
+):
+    """
+    Run batch_prefill with sink tokens and compare against torch reference.
+
+    sink_ptr_value: float or None. When float, a sink_ptr tensor of shape
+                    [num_qo_heads] filled with this value is passed to the kernel.
+    """
+    if seed is not None:
+        torch.manual_seed(seed)
+
+    k_vector_size = get_vector_size(dtype)
+
+    # kv_len must be large enough to create a real gap between sink and window
+    if skip_test_if(
+        kv_len <= sink_size + window_left + 1,
+        f"kv_len={kv_len} too small for gap (need >{sink_size + window_left + 1})",
+    ):
+        return {"status": "skipped"}
+
+    qo_lens = build_qo_lens(batch_size, qo_len, randomize=batch_size > 1)
+    kv_lens = build_kv_lens(batch_size, kv_len, qo_lens, randomize=batch_size > 1)
+    max_qo_len = qo_lens.max().item()
+    max_kv_len = kv_lens.max().item()
+    q_indptr_cpu = convert_lens_to_indptr(qo_lens)
+
+    total_q = q_indptr_cpu[-1]
+    q = build_q_tensor(total_q, num_qo_heads, head_dim, dtype, -5, 5)
+
+    kv_cache = build_paged_kv_cache(
+        batch_size,
+        kv_len,
+        page_size,
+        num_kv_heads,
+        head_dim,
+        kv_lens,
+        -5,
+        5,
+        dtype,
+        contiguous_kv=True,
+    )
+    kv_data_fp32 = kv_cache["kv_data_fp32"]
+    kv_indices_cpu = kv_cache["kv_indices_cpu"]
+    kv_indptr_cpu_cache = kv_cache["kv_indptr_cpu"]
+    kv_last_page_len_cpu = kv_cache["kv_last_page_len_cpu"]
+
+    k_cache_ref, v_cache_ref = extract_kv_caches(kv_cache, contiguous_kv=True)
+    k_cache, v_cache = apply_kv_layout(
+        k_cache_ref,
+        v_cache_ref,
+        num_kv_heads,
+        head_dim,
+        page_size,
+        k_vector_size,
+        "vectorized",
+    )
+
+    # Build sink_ptr tensor
+    sink_ptr = None
+    if sink_ptr_value is not None:
+        sink_ptr = torch.full(
+            (num_qo_heads,), sink_ptr_value, dtype=torch.float32, device="cuda"
+        )
+
+    # -- Torch reference ------------------------------------------------------
+    # kv_data_fp32: [total_pages, 2, page_size, num_kv_heads, head_dim]
+    #   dim 1: 0=K, 1=V
+    o_ref_list = []
+    for i in range(batch_size):
+        used_idx = kv_indices_cpu[kv_indptr_cpu_cache[i] : kv_indptr_cpu_cache[i + 1]]
+        last_len = kv_last_page_len_cpu[i].item()
+
+        # Full pages: [num_full_pages, page_size, num_kv_heads, head_dim]
+        # Last page: [:last_len, num_kv_heads, head_dim]
+        ki = torch.cat(
+            [
+                kv_data_fp32[used_idx[:-1], 0].reshape(-1, num_kv_heads, head_dim),
+                kv_data_fp32[used_idx[-1], 0, :last_len].reshape(
+                    -1, num_kv_heads, head_dim
+                ),
+            ],
+            dim=0,
+        ).to(dtype)
+        vi = torch.cat(
+            [
+                kv_data_fp32[used_idx[:-1], 1].reshape(-1, num_kv_heads, head_dim),
+                kv_data_fp32[used_idx[-1], 1, :last_len].reshape(
+                    -1, num_kv_heads, head_dim
+                ),
+            ],
+            dim=0,
+        ).to(dtype)
+
+        qi = q[q_indptr_cpu[i] : q_indptr_cpu[i + 1]]
+
+        if num_qo_heads != num_kv_heads:
+            ratio = num_qo_heads // num_kv_heads
+            ki = ki.repeat_interleave(ratio, dim=1)
+            vi = vi.repeat_interleave(ratio, dim=1)
+
+        o_ref_list.append(
+            ref_masked_attention_with_sink(qi, ki, vi, window_left, sink_size, sink_ptr)
+        )
+    o_ref = torch.cat(o_ref_list, dim=0)
+
+    # -- CK kernel -------------------------------------------------------------
+    kv_indptr_gpu = kv_indptr_cpu_cache.to(0)
+    kv_indices_gpu = kv_indices_cpu.to(0)
+    kv_last_page_lens = kv_last_page_len_cpu.to(0)
+    cu_seqlens_q = q_indptr_cpu.to(0)
+
+    out = aiter.mha_batch_prefill_func(
+        q,
+        k_cache,
+        v_cache,
+        cu_seqlens_q,
+        kv_indptr_gpu,
+        kv_indices_gpu,
+        max_seqlen_q=max_qo_len,
+        max_seqlen_k=max_kv_len,
+        causal=True,
+        window_size=(window_left, -1),
+        sink_size=sink_size,
+        sink_ptr=sink_ptr,
+        kv_last_page_lens=kv_last_page_lens,
+        return_lse=False,
+    )
+
+    # -- Compare ---------------------------------------------------------------
+    rtol, atol = get_tolerances(dtype)
+    assert_output_matches_reference(out, q_indptr_cpu, o_ref, rtol, atol)
+    return {"status": "passed"}
+
+
+# ---------------------------------------------------------------------------
+# AICK-1171 reproducer: load_physical_pages OOB read on V prefetch lookahead
+#
+# Ported from 3rdparty/composable_kernel/test_rocm_mha_attn.py --case crash1_r8
+# (the bisect family that isolated the bug to total cache size, i.e. the page
+# table is read past the valid region).
+#
+# Crash shape from Tencent Hunyuan / MI-308X:
+#   prefill (q=2042, kv=2042), 10 q-heads, 1 kv-head, head_dim=128,
+#   page_size=16, bf16, causal=True
+#
+# Trigger conditions the standard `build_paged_kv_cache` masks:
+#   1. `kv_indices_cpu` here is built at EXACT length (no 128-element zero
+#      padding), so an OOB `page_idx[N]` read no longer falls into a benign
+#      pad region of value 0.
+#   2. The cache tensor has unused trailing pages (n_used < total_blocks)
+#      that we POISON with sentinel data -- if the kernel reads past the
+#      page table and into one of those pages, the output diverges from
+#      the reference and the assert fires.
+# ---------------------------------------------------------------------------
+def _build_aick1171_paged_kv_cache(
+    kv_len, page_size, num_kv_heads, head_dim, dtype, total_blocks, seed
+):
+    """Build a paged KV cache shaped exactly like the AICK-1171 reproducer.
+
+    Mirrors `build_paged_kv_cache`'s `make_scaled_rand` distribution (so the
+    tolerance picture matches the rest of the suite), but with two trigger
+    knobs that the standard helper masks:
+      - `kv_indices_cpu` is exactly `n_used` entries (no 128-element zero pad),
+        so an OOB `page_idx[N]` no longer falls into a benign 0-page.
+      - Cache slots `[n_used .. total_blocks-1]` are filled with a sentinel
+        value large enough to dominate softmax -- any OOB read of those pages
+        causes a numerically detectable mismatch.
+    """
+    n_used = (kv_len + page_size - 1) // page_size
+    assert total_blocks >= n_used
+
+    # Valid region: same distribution as build_paged_kv_cache (-5, 5).
+    valid_shape = [n_used, 2, page_size, num_kv_heads, head_dim]
+    valid = make_scaled_rand(-5, 5, *valid_shape, dtype=torch.float32).to(0)
+
+    kv_shape = [total_blocks, 2, page_size, num_kv_heads, head_dim]
+    kv_data_fp32 = torch.empty(*kv_shape, device="cuda", dtype=torch.float32)
+    kv_data_fp32[:n_used] = valid
+    kv_data_fp32[n_used:] = 50.0  # sentinel -- any read of these dominates softmax
+
+    kv_data = kv_data_fp32.to(dtype)
+
+    # Logical pages 0..n_used-1 map to a permutation of physical slots inside
+    # the valid region. kv_indices_cpu is exactly n_used long: the bug, if
+    # present, dereferences whatever lies past the tensor's buffer end.
+    page_perm = torch.randperm(
+        n_used, generator=torch.Generator().manual_seed(seed)
+    ).int()
+    kv_indices_cpu = page_perm.contiguous()
+
+    kv_indptr_cpu = torch.tensor([0, n_used], dtype=torch.int32)
+    kv_last_page_len_cpu = torch.tensor(
+        [(kv_len - 1) % page_size + 1], dtype=torch.int32
+    )
+    return {
+        "kv_data_fp32": kv_data_fp32,
+        "kv_data": kv_data,
+        "kv_indptr_cpu": kv_indptr_cpu,
+        "kv_indices_cpu": kv_indices_cpu,
+        "kv_last_page_len_cpu": kv_last_page_len_cpu,
+        "max_num_pages_per_seq": n_used,
+        "total_num_pages": total_blocks,
+    }
+
+
+@pytest.mark.parametrize(
+    "total_blocks",
+    # Mirrors crash1_r8_blocks_{160,164,168,176,208,256}: 128 used + padding.
+    # 160 was the smallest size that consistently faulted on MI-308X; 168
+    # was the bisect boundary; >=256 silently passed under the bug because
+    # OOB reads still landed in valid (zero) memory.
+    [160, 164, 168, 176, 208, 256],
+)
+def test_batch_prefill_aick1171_oob_page_table_read(total_blocks):
+    """AICK-1171: page-table OOB read in load_physical_pages V prefetch.
+
+    With the fix in place (clamp_token_idx / max_page_table_idx), output must
+    match the torch reference regardless of `total_blocks`. Without the fix,
+    runs with `total_blocks` ? {160..167} fault on gfx942/MI-308X, and the
+    larger sizes silently corrupt output by reading the sentinel pages.
+    """
+    torch.manual_seed(42)
+
+    # Exact crash1_r8 shape
+    qo_len = kv_len = 2042
+    num_qo_heads, num_kv_heads = 10, 1
+    head_dim = 128
+    page_size = 16
+    dtype = torch.bfloat16
+    causal = True
+
+    qo_lens = torch.tensor([qo_len], dtype=torch.int32)
+    q_indptr_cpu = convert_lens_to_indptr(qo_lens)
+    total_q = q_indptr_cpu[-1].item()
+    q = build_q_tensor(total_q, num_qo_heads, head_dim, dtype, -10, 10)
+
+    kv_cache = _build_aick1171_paged_kv_cache(
+        kv_len=kv_len,
+        page_size=page_size,
+        num_kv_heads=num_kv_heads,
+        head_dim=head_dim,
+        dtype=dtype,
+        total_blocks=total_blocks,
+        seed=42,
+    )
+
+    q_indptr_gpu = q_indptr_cpu.to(0)
+    kv_indptr_gpu = kv_cache["kv_indptr_cpu"].to(0)
+    kv_indices_gpu = kv_cache["kv_indices_cpu"].to(0)
+    kv_last_page_len_gpu = kv_cache["kv_last_page_len_cpu"].to(0)
+
+    k_cache_ref, v_cache_ref = extract_kv_caches(kv_cache, contiguous_kv=True)
+    k_cache, v_cache = apply_kv_layout(
+        k_cache_ref,
+        v_cache_ref,
+        num_kv_heads,
+        head_dim,
+        page_size,
+        get_vector_size(dtype),
+        "vectorized",
+    )
+
+    o_ref = build_reference_output(
+        q,
+        q_indptr_cpu,
+        kv_cache["kv_data_fp32"],
+        kv_cache["kv_indices_cpu"],
+        kv_cache["kv_indptr_cpu"],
+        kv_cache["kv_last_page_len_cpu"],
+        num_kv_heads,
+        head_dim,
+        dtype,
+        causal,
+        logits_soft_cap=0.0,
+    )
+
+    out = run_ck(
+        batch_size=1,
+        num_kv_heads=num_kv_heads,
+        q=q,
+        k_cache=k_cache,
+        v_cache=v_cache,
+        cu_seqlens_q=q_indptr_gpu,
+        kv_indptr=kv_indptr_gpu,
+        kv_page_indices=kv_indices_gpu,
+        max_seqlen_q=qo_len,
+        max_seqlen_k=kv_len,
+        causal=causal,
+        kv_last_page_lens=kv_last_page_len_gpu,
+    )
+
+    # Use the project-standard bf16 tolerance (matches main test_batch_prefill).
+    rtol, atol = get_tolerances(dtype)
+    assert_output_matches_reference(out, q_indptr_cpu, o_ref, rtol, atol)
+
+
+# ===========================================================================
+# HIP Virtual Memory Management (VMM) bindings -- used by the AICK-1171
+# guard-page test below.
+#
+# Allocates a GPU buffer that ends exactly at an unmapped virtual page boundary
+# so any read past the buffer end deterministically triggers a GPU memory access
+# fault. PyTorch's CUDACachingAllocator pads OOB reads with mapped pool memory
+# and silently masks the fault -- we need raw HIP VMM API to control the page
+# layout. This block is inlined (rather than a separate helper module) so the
+# test file is self-contained for committing.
+#
+# ROCm 7.x VMM API surface used:
+#   hipMemGetAllocationGranularity   - query min page size for VMM ops
+#   hipMemAddressReserve / Free      - reserve / release VA range
+#   hipMemCreate / Release           - allocate / release physical handle
+#   hipMemMap / Unmap                - bind physical to VA / unbind
+#   hipMemSetAccess                  - set RW permissions on mapped range
+# ===========================================================================
+
+_HIP_LIB = "libamdhip64.so"
+
+# Enum constants (mirror hip/hip_runtime_api.h)
+_HIP_MEM_LOCATION_TYPE_DEVICE = 1
+_HIP_MEM_ALLOCATION_TYPE_PINNED = 1
+_HIP_MEM_HANDLE_TYPE_NONE = 0
+_HIP_MEM_ACCESS_FLAGS_PROT_READWRITE = 3
+_HIP_MEM_ALLOC_GRANULARITY_MINIMUM = 0
+_HIP_MEMCPY_HOST_TO_DEVICE = 1
+_HIP_MEMCPY_DEVICE_TO_HOST = 2
+
+
+# Structures (must mirror hip/hip_runtime_api.h byte layout exactly)
+class _HipMemLocation(ctypes.Structure):
+    _fields_ = [
+        ("type", ctypes.c_int),
+        ("id", ctypes.c_int),
+    ]
+
+
+class _HipMemAllocFlags(ctypes.Structure):
+    _fields_ = [
+        ("compressionType", ctypes.c_ubyte),
+        ("gpuDirectRDMACapable", ctypes.c_ubyte),
+        ("usage", ctypes.c_ushort),
+        ("reserved", ctypes.c_ubyte * 4),
+    ]
+
+
+class _HipMemAllocationProp(ctypes.Structure):
+    _fields_ = [
+        ("type", ctypes.c_int),
+        ("requestedHandleType", ctypes.c_int),
+        ("location", _HipMemLocation),
+        ("win32HandleMetaData", ctypes.c_void_p),
+        ("allocFlags", _HipMemAllocFlags),
+    ]
+
+
+class _HipMemAccessDesc(ctypes.Structure):
+    _fields_ = [
+        ("location", _HipMemLocation),
+        ("flags", ctypes.c_int),
+    ]
+
+
+# Catch silent ROCm header drift at import time. If a future ROCm release adds
+# a field to any of these structs without our binding being updated, ctypes
+# would silently write garbage into the new field's bytes. These assertions
+# fail loudly at module load instead. Sizes verified against ROCm 7.2.0.
+assert ctypes.sizeof(_HipMemLocation) == 8, (
+    f"_HipMemLocation size mismatch: {ctypes.sizeof(_HipMemLocation)} != 8 "
+    f"(ROCm header changed?)"
+)
+assert ctypes.sizeof(_HipMemAllocFlags) == 8, (
+    f"_HipMemAllocFlags size mismatch: {ctypes.sizeof(_HipMemAllocFlags)} != 8 "
+    f"(ROCm header changed?)"
+)
+assert ctypes.sizeof(_HipMemAllocationProp) == 32, (
+    f"_HipMemAllocationProp size mismatch: "
+    f"{ctypes.sizeof(_HipMemAllocationProp)} != 32 (ROCm header changed?)"
+)
+assert ctypes.sizeof(_HipMemAccessDesc) == 12, (
+    f"_HipMemAccessDesc size mismatch: {ctypes.sizeof(_HipMemAccessDesc)} != 12 "
+    f"(ROCm header changed?)"
+)
+
+
+# Library binding (lazy -- first call to make_guarded_int32_tensor populates).
+# Loading libamdhip64.so at module top would break test collection on non-ROCm
+# CI machines that import this file for unrelated tests.
+_hip = None
+
+
+def _hip_lib():
+    """Lazy CDLL loader + argtype/restype setup. Idempotent; subsequent calls
+    return the cached handle."""
+    global _hip
+    if _hip is not None:
+        return _hip
+    lib = ctypes.CDLL(_HIP_LIB)
+
+    lib.hipMemGetAllocationGranularity.argtypes = [
+        ctypes.POINTER(ctypes.c_size_t),
+        ctypes.POINTER(_HipMemAllocationProp),
+        ctypes.c_int,
+    ]
+    lib.hipMemGetAllocationGranularity.restype = ctypes.c_int
+
+    lib.hipMemAddressReserve.argtypes = [
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.c_size_t,
+        ctypes.c_size_t,
+        ctypes.c_void_p,
+        ctypes.c_ulonglong,
+    ]
+    lib.hipMemAddressReserve.restype = ctypes.c_int
+
+    lib.hipMemAddressFree.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+    lib.hipMemAddressFree.restype = ctypes.c_int
+
+    lib.hipMemCreate.argtypes = [
+        ctypes.POINTER(ctypes.c_ulonglong),
+        ctypes.c_size_t,
+        ctypes.POINTER(_HipMemAllocationProp),
+        ctypes.c_ulonglong,
+    ]
+    lib.hipMemCreate.restype = ctypes.c_int
+
+    lib.hipMemRelease.argtypes = [ctypes.c_ulonglong]
+    lib.hipMemRelease.restype = ctypes.c_int
+
+    lib.hipMemMap.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+        ctypes.c_size_t,
+        ctypes.c_ulonglong,
+        ctypes.c_ulonglong,
+    ]
+    lib.hipMemMap.restype = ctypes.c_int
+
+    lib.hipMemUnmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+    lib.hipMemUnmap.restype = ctypes.c_int
+
+    lib.hipMemSetAccess.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+        ctypes.POINTER(_HipMemAccessDesc),
+        ctypes.c_size_t,
+    ]
+    lib.hipMemSetAccess.restype = ctypes.c_int
+
+    lib.hipMemcpy.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+        ctypes.c_int,
+    ]
+    lib.hipMemcpy.restype = ctypes.c_int
+
+    lib.hipGetErrorString.argtypes = [ctypes.c_int]
+    lib.hipGetErrorString.restype = ctypes.c_char_p
+
+    _hip = lib
+    return _hip
+
+
+def _hip_check(err: int, where: str):
+    if err != 0:
+        msg = _hip_lib().hipGetErrorString(err)
+        msg_str = msg.decode() if msg else f"unknown_err_{err}"
+        raise RuntimeError(f"HIP error in {where}: {err} ({msg_str})")
+
+
+def _build_alloc_prop(device: int) -> _HipMemAllocationProp:
+    prop = _HipMemAllocationProp()
+    prop.type = _HIP_MEM_ALLOCATION_TYPE_PINNED
+    prop.requestedHandleType = _HIP_MEM_HANDLE_TYPE_NONE
+    prop.location.type = _HIP_MEM_LOCATION_TYPE_DEVICE
+    prop.location.id = device
+    prop.win32HandleMetaData = None
+    return prop
+
+
+def _alloc_int32_with_guard_page(num_indices: int, device: int = 0):
+    """Allocate `num_indices * 4` bytes of int32 GPU memory with a guard page.
+
+    Memory layout:
+        [ mapped page (size=G) | UNMAPPED page (size=G) ]
+        |<-- (G - num*4) -->|<--- num*4 bytes --->|
+                             ^                    ^
+                          raw_ptr              raw_ptr + num*4 = page boundary
+
+    Any GPU access to addresses >= raw_ptr + num*4 hits the unmapped page and
+    causes hardware MEMORY_VIOLATION.
+
+    Returns: (raw_ptr, granularity, cleanup_handle)
+    """
+    if num_indices <= 0:
+        raise ValueError(f"num_indices must be positive, got {num_indices}")
+
+    hip = _hip_lib()
+    prop = _build_alloc_prop(device)
+    g = ctypes.c_size_t(0)
+    _hip_check(
+        hip.hipMemGetAllocationGranularity(
+            ctypes.byref(g),
+            ctypes.byref(prop),
+            _HIP_MEM_ALLOC_GRANULARITY_MINIMUM,
+        ),
+        "hipMemGetAllocationGranularity",
+    )
+    G = g.value
+
+    buf_size = num_indices * 4
+    if buf_size > G:
+        raise ValueError(
+            f"Buffer size {buf_size} exceeds VMM page granularity {G}; "
+            f"reduce num_indices to <= {G // 4}"
+        )
+
+    # 1. Reserve 2*G of contiguous VA. First half mapped, second half = guard.
+    va_ptr = ctypes.c_void_p(0)
+    _hip_check(
+        hip.hipMemAddressReserve(
+            ctypes.byref(va_ptr),
+            2 * G,
+            G,
+            ctypes.c_void_p(0),
+            ctypes.c_ulonglong(0),
+        ),
+        "hipMemAddressReserve",
+    )
+
+    # 2. Allocate physical handle of size G.
+    phys_handle = ctypes.c_ulonglong(0)
+    try:
+        _hip_check(
+            hip.hipMemCreate(
+                ctypes.byref(phys_handle),
+                G,
+                ctypes.byref(prop),
+                ctypes.c_ulonglong(0),
+            ),
+            "hipMemCreate",
+        )
+    except Exception:
+        hip.hipMemAddressFree(va_ptr, 2 * G)
+        raise
+
+    # 3. Map physical handle to first G of VA. Second G remains UNMAPPED.
+    try:
+        _hip_check(
+            hip.hipMemMap(va_ptr, G, 0, phys_handle, ctypes.c_ulonglong(0)),
+            "hipMemMap",
+        )
+    except Exception:
+        hip.hipMemRelease(phys_handle)
+        hip.hipMemAddressFree(va_ptr, 2 * G)
+        raise
+
+    # 4. Grant device RW access on the mapped page.
+    desc = _HipMemAccessDesc()
+    desc.location.type = _HIP_MEM_LOCATION_TYPE_DEVICE
+    desc.location.id = device
+    desc.flags = _HIP_MEM_ACCESS_FLAGS_PROT_READWRITE
+    try:
+        _hip_check(
+            hip.hipMemSetAccess(va_ptr, G, ctypes.byref(desc), 1),
+            "hipMemSetAccess",
+        )
+    except Exception:
+        hip.hipMemUnmap(va_ptr, G)
+        hip.hipMemRelease(phys_handle)
+        hip.hipMemAddressFree(va_ptr, 2 * G)
+        raise
+
+    # 5. Place buffer at the END of the mapped page so it touches the guard.
+    raw_ptr = va_ptr.value + (G - buf_size)
+    return raw_ptr, G, (va_ptr, phys_handle)
+
+
+def _free_guard_page(handle, granularity: int):
+    """Release VA + physical handle. Order matters: unmap, release, free VA."""
+    hip = _hip_lib()
+    va_ptr, phys_handle = handle
+    hip.hipMemUnmap(va_ptr, granularity)
+    hip.hipMemRelease(phys_handle)
+    hip.hipMemAddressFree(va_ptr, 2 * granularity)
+
+
+def make_guarded_int32_tensor(values, device: int = 0):
+    """Wrap a guarded int32 buffer as a torch.Tensor (zero-copy via CAI).
+
+    The tensor's data_ptr() points to memory with an unmapped page right
+    after the buffer end. Any GPU read past the buffer faults.
+
+    Used by test_batch_prefill_aick1171_hard_fault_via_guard_page below.
+    """
+    import numpy as np
+
+    if isinstance(values, torch.Tensor):
+        values_np = values.detach().cpu().to(torch.int32).contiguous().numpy()
+    else:
+        values_np = np.ascontiguousarray(np.asarray(values, dtype=np.int32))
+    n = values_np.size
+
+    raw_ptr, G, handle = _alloc_int32_with_guard_page(n, device=device)
+    _hip_check(
+        _hip_lib().hipMemcpy(
+            ctypes.c_void_p(raw_ptr),
+            ctypes.c_void_p(values_np.ctypes.data),
+            n * 4,
+            _HIP_MEMCPY_HOST_TO_DEVICE,
+        ),
+        "hipMemcpy H2D init",
+    )
+
+    cai_holder = type("_CAIHolder", (), {})()
+    cai_holder.__cuda_array_interface__ = {
+        "shape": (n,),
+        "typestr": "<i4",
+        "data": (raw_ptr, False),
+        "version": 3,
+        "strides": None,
+        "stream": torch.cuda.current_stream(device).cuda_stream,
+    }
+    tensor = torch.as_tensor(cai_holder, device=f"cuda:{device}")
+
+    # weakref.finalize survives interpreter-shutdown ordering (a naive __del__
+    # can fail because module globals like _hip get None'd before tensor.__del__
+    # runs, leaving VMM mappings leaked).
+    tensor._guard_finalizer = weakref.finalize(
+        tensor,
+        _free_guard_page,
+        handle,
+        G,
+    )
+    return tensor
+
+
+# ---------------------------------------------------------------------------
+# AICK-1171 hard-fault regression test (companion to the sentinel-padding test
+# above).
+#
+# Mechanism difference from test_batch_prefill_aick1171_oob_page_table_read:
+#   Sentinel test  : poisons KV cache with sentinel values; depends on the
+#                    OOB-read page index being CONSUMED by V load to detect
+#                    numerical corruption. Defends against future
+#                    "prefetch becomes consumed" regressions.
+#   Guard-page test: places kv_page_indices buffer against an unmapped HIP
+#                    VMM page. Any GPU read past the buffer end faults
+#                    deterministically (HSA MEMORY_VIOLATION), regardless of
+#                    whether the loaded value flows downstream. Catches the
+#                    actual AICK-1171 manifestation: GPU coredump from
+#                    speculative prefetch reading page_idx[128].
+#
+# Subprocess isolation is REQUIRED: GPU memory fault sends SIGABRT/SIGPIPE to
+# the entire process; no try/except in pytest can catch it.
+# ---------------------------------------------------------------------------
+
+
+# The OOB read at page_idx[128] overruns the kv_page_indices buffer (not
+# kv_data), so the fault trigger is independent of total_blocks. We still
+# parametrize two values [160, 192] as a defensive coverage hedge: if a
+# future kernel variant unexpectedly ties OOB-read consumption to a tile
+# shape that depends on total_blocks, the second config catches it.
+@pytest.mark.parametrize("total_blocks", [160, 192])
+def test_batch_prefill_aick1171_hard_fault_via_guard_page(total_blocks):
+    """AICK-1171: V prefetch reads page_idx[128] past valid range, GPU faults.
+
+    Pre-fix:  child subprocess dies via signal (SIGABRT/SIGPIPE), stderr
+              contains 'Memory access fault by GPU node-N on address 0x...'.
+    Post-fix: clamp_token_idx / max_page_table_idx prevents the OOB load,
+              kernel completes, output matches reference, child exits 0.
+
+    Detection requires subprocess isolation (see module-level comment).
+    """
+    import textwrap as _textwrap
+
+    aiter_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+    child_code = _textwrap.dedent(f"""
+        import sys
+        sys.path.insert(0, {aiter_root!r})
+        import torch
+        from op_tests.test_batch_prefill import (
+            _build_aick1171_paged_kv_cache,
+            build_q_tensor, convert_lens_to_indptr,
+            extract_kv_caches, apply_kv_layout, get_vector_size,
+            build_reference_output, run_ck,
+            get_tolerances, assert_output_matches_reference,
+        )
+        from op_tests.test_batch_prefill import make_guarded_int32_tensor
+
+        torch.manual_seed(42)
+
+        # Exact crash1_r8 shape from the AICK-1171 reproducer
+        qo_len = kv_len = 2042
+        num_qo_heads, num_kv_heads = 10, 1
+        head_dim = 128
+        page_size = 16
+        dtype = torch.bfloat16
+        causal = True
+        total_blocks = {total_blocks}
+
+        qo_lens = torch.tensor([qo_len], dtype=torch.int32)
+        q_indptr_cpu = convert_lens_to_indptr(qo_lens)
+        total_q = q_indptr_cpu[-1].item()
+        q = build_q_tensor(total_q, num_qo_heads, head_dim, dtype, -10, 10)
+
+        kv_cache = _build_aick1171_paged_kv_cache(
+            kv_len=kv_len, page_size=page_size, num_kv_heads=num_kv_heads,
+            head_dim=head_dim, dtype=dtype,
+            total_blocks=total_blocks, seed=42,
+        )
+
+        # KEY DIFFERENCE vs sentinel test: kv_page_indices is allocated with a
+        # HIP VMM guard page right after the buffer. Any OOB read deterministically
+        # triggers MEMORY_VIOLATION instead of relying on allocator-pool garbage
+        # to leak into V loads.
+        kv_indices_gpu = make_guarded_int32_tensor(
+            kv_cache["kv_indices_cpu"], device=0,
+        )
+
+        q_indptr_gpu = q_indptr_cpu.to(0)
+        kv_indptr_gpu = kv_cache["kv_indptr_cpu"].to(0)
+        kv_last_page_len_gpu = kv_cache["kv_last_page_len_cpu"].to(0)
+
+        k_cache_ref, v_cache_ref = extract_kv_caches(kv_cache, contiguous_kv=True)
+        k_cache, v_cache = apply_kv_layout(
+            k_cache_ref, v_cache_ref,
+            num_kv_heads, head_dim, page_size,
+            get_vector_size(dtype), 'vectorized',
+        )
+
+        o_ref = build_reference_output(
+            q, q_indptr_cpu, kv_cache['kv_data_fp32'],
+            kv_cache['kv_indices_cpu'], kv_cache['kv_indptr_cpu'],
+            kv_cache['kv_last_page_len_cpu'],
+            num_kv_heads, head_dim, dtype, causal,
+            logits_soft_cap=0.0,
+        )
+
+        out = run_ck(
+            batch_size=1,
+            num_kv_heads=num_kv_heads,
+            q=q,
+            k_cache=k_cache,
+            v_cache=v_cache,
+            cu_seqlens_q=q_indptr_gpu,
+            kv_indptr=kv_indptr_gpu,
+            kv_page_indices=kv_indices_gpu,
+            max_seqlen_q=qo_len,
+            max_seqlen_k=kv_len,
+            causal=causal,
+            kv_last_page_lens=kv_last_page_len_gpu,
+        )
+        torch.cuda.synchronize()  # surface async fault if any
+
+        # Post-fix path only -- verify numerical correctness
+        rtol, atol = get_tolerances(dtype)
+        assert_output_matches_reference(out, q_indptr_cpu, o_ref, rtol, atol)
+        print('AICK1171_GUARD_PAGE_OK', flush=True)
+    """)
+
+    result = run_in_subprocess(child_code)
+
+    if is_gpu_memory_fault(result.returncode, result.stderr):
+        pytest.fail(
+            "AICK-1171 hard fault detected -- V prefetch read past "
+            "kv_page_indices buffer end and hit guard page.\n"
+            f"  rc={result.returncode}\n"
+            f"  stderr (last 1KB):\n{result.stderr[-1024:]}\n"
+            "Fix in load_physical_pages (clamp page_id to max_page_table_idx) "
+            "is missing or has regressed."
+        )
+
+    if result.returncode != 0:
+        pytest.fail(
+            f"Child subprocess failed with non-fault error (rc={result.returncode}):\n"
+            f"  stdout: {result.stdout[-500:]}\n"
+            f"  stderr: {result.stderr[-1024:]}"
+        )
+
+    assert "AICK1171_GUARD_PAGE_OK" in result.stdout, (
+        f"Subprocess didn't reach completion marker:\n"
+        f"  stdout: {result.stdout!r}\n  stderr: {result.stderr!r}"
+    )
+
+
+@pytest.mark.parametrize("seed", [42])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize(
+    "sink_ptr_value",
+    [None, 0.0, 2.0],
+    ids=["ptr=None", "ptr=0.0", "ptr=2.0"],
+)
+@pytest.mark.parametrize("sink_size", [4, 16])
+@pytest.mark.parametrize(
+    "window_left,kv_len",
+    [(128, 512), (1024, 2048)],
+    ids=["win=128/kv=512", "win=1024/kv=2048"],
+)
+@pytest.mark.parametrize("qo_len", [32, 128])
+@pytest.mark.parametrize("num_qo_heads,num_kv_heads", [(8, 1), (4, 4)])
+@pytest.mark.parametrize("head_dim", [128])
+@pytest.mark.parametrize("page_size", [16])
+@pytest.mark.parametrize("batch_size", [1, 2])
+def test_batch_prefill_sink(
+    batch_size,
+    page_size,
+    head_dim,
+    num_qo_heads,
+    num_kv_heads,
+    qo_len,
+    window_left,
+    kv_len,
+    sink_size,
+    sink_ptr_value,
+    dtype,
+    seed,
+):
+    """
+    Test batch_prefill with StreamLLM sink token support.
+
+    Validates:
+    - sink_size: first sink_size KV positions always attended (never window-masked)
+    - sink_ptr: virtual sink token with fixed logit participates in softmax
+    - window_left + sink_size creates a real gap; gap tokens are correctly masked
+    """
+    run_batch_prefill_sink(
+        batch_size=batch_size,
+        qo_len=qo_len,
+        kv_len=kv_len,
+        page_size=page_size,
+        num_qo_heads=num_qo_heads,
+        num_kv_heads=num_kv_heads,
+        head_dim=head_dim,
+        window_left=window_left,
+        sink_size=sink_size,
+        sink_ptr_value=sink_ptr_value,
+        dtype=dtype,
+        seed=seed,
+    )
+
+
+_VIRTUAL_SINK_CASES = [
+    (1, -1, True),
+    (1, 8, True),
+    (1, 1, True),
+    (2, -1, True),
+    (1, -1, False),
+]
+
+
+@pytest.mark.parametrize("qo_len,window_left,with_sink", _VIRTUAL_SINK_CASES)
+def test_batch_prefill_virtual_sink(qo_len, window_left, with_sink):
+    torch.manual_seed(42)
+    kv_lens, num_heads, num_kv_heads, head_dim = (4, 7), 8, 2, 128
+    q = torch.randn(
+        (len(kv_lens) * qo_len, num_heads, head_dim),
+        dtype=torch.bfloat16,
+        device="cuda",
+    )
+    k = torch.randn(
+        (sum(kv_lens), num_kv_heads, head_dim), dtype=q.dtype, device=q.device
+    )
+    v = torch.randn_like(k)
+    sink = (
+        torch.linspace(-1.0, 3.0, num_heads, dtype=torch.float32, device=q.device)
+        if with_sink
+        else None
+    )
+    kv_indices = torch.randperm(sum(kv_lens), device=q.device).to(torch.int32)
+    out = aiter.mha_batch_prefill_func(
+        q,
+        k,
+        v,
+        torch.tensor([0, qo_len, 2 * qo_len], dtype=torch.int32, device=q.device),
+        torch.tensor([0, kv_lens[0], sum(kv_lens)], dtype=torch.int32, device=q.device),
+        kv_indices,
+        max_seqlen_q=qo_len,
+        max_seqlen_k=max(kv_lens),
+        causal=True,
+        window_size=(window_left, -1),
+        sink_ptr=sink,
+    )
+    expected = []
+    offset = 0
+    for i, kv_len in enumerate(kv_lens):
+        indices = kv_indices[offset : offset + kv_len].long()
+        expected.append(
+            ref_masked_attention_with_sink(
+                q[i * qo_len : (i + 1) * qo_len],
+                k[indices].repeat_interleave(num_heads // num_kv_heads, dim=1),
+                v[indices].repeat_interleave(num_heads // num_kv_heads, dim=1),
+                window_left,
+                0,
+                sink,
+            )
+        )
+        offset += kv_len
+    rtol, atol = get_tolerances(q.dtype)
+    torch.testing.assert_close(out, torch.cat(expected), rtol=rtol, atol=atol)
+
+
+_FULL_ATTENTION_CASES = [
+    (False, (-1, -1)),
+    (False, (100, -1)),
+    (False, (-1, 100)),
+    (False, (100, 100)),
+    (True, (-1, -1)),
+    (True, (2, -1)),
+]
+
+
+@pytest.mark.parametrize("qo_len", [1, 4])
+@pytest.mark.parametrize("with_sink", [False, True])
+@pytest.mark.parametrize("causal,window", _FULL_ATTENTION_CASES)
+def test_batch_prefill_full_attention(qo_len, with_sink, causal, window):
+    torch.manual_seed(42)
+    kv_lens, num_heads, num_kv_heads, head_dim = (37, 100), 8, 2, 128
+    q = torch.randn(
+        (2 * qo_len, num_heads, head_dim), dtype=torch.bfloat16, device="cuda"
+    )
+    k = torch.randn(
+        (sum(kv_lens), num_kv_heads, head_dim), dtype=q.dtype, device=q.device
+    )
+    v = torch.randn_like(k)
+    sink = (
+        torch.linspace(-1.0, 3.0, num_heads, dtype=torch.float32, device=q.device)
+        if with_sink
+        else None
+    )
+    indices = torch.randperm(sum(kv_lens), device=q.device).to(torch.int32)
+    out = aiter.mha_batch_prefill_func(
+        q,
+        k,
+        v,
+        torch.tensor([0, qo_len, 2 * qo_len], dtype=torch.int32, device=q.device),
+        torch.tensor([0, kv_lens[0], sum(kv_lens)], dtype=torch.int32, device=q.device),
+        indices,
+        max_seqlen_q=qo_len,
+        max_seqlen_k=max(kv_lens),
+        causal=causal,
+        window_size=window,
+        sink_size=2,
+        sink_ptr=sink,
+    )
+    expected = []
+    offset = 0
+    for i, kv_len in enumerate(kv_lens):
+        pages = indices[offset : offset + kv_len].long()
+        expected.append(
+            ref_masked_attention_with_sink(
+                q[i * qo_len : (i + 1) * qo_len],
+                k[pages].repeat_interleave(num_heads // num_kv_heads, dim=1),
+                v[pages].repeat_interleave(num_heads // num_kv_heads, dim=1),
+                window[0],
+                2,
+                sink,
+                window_right=0 if causal else window[1],
+            )
+        )
+        offset += kv_len
+    rtol, atol = get_tolerances(q.dtype)
+    torch.testing.assert_close(out, torch.cat(expected), rtol=rtol, atol=atol)
+
+
+# CI runs `python3 test_batch_prefill.py` (no pytest), so the __main__ block
+# above only executes the non-sink scenarios. Add a small representative sweep
+# of the StreamLLM sink scenarios here so they actually exercise in CI.
+if __name__ == "__main__":
+    sink_cases = list(
+        itertools.product(
+            [(128, 512), (1024, 2048)],  # (window_left, kv_len)
+            [4],  # sink_size
+            [None, 2.0],  # sink_ptr_value
+            [torch.bfloat16],  # dtype
+        )
+    )
+    for (window_left, kv_len), sink_size, sink_ptr_value, dtype in sink_cases:
+        run_batch_prefill_sink(
+            batch_size=1,
+            qo_len=128,
+            kv_len=kv_len,
+            page_size=16,
+            num_qo_heads=8,
+            num_kv_heads=1,
+            head_dim=128,
+            window_left=window_left,
+            sink_size=sink_size,
+            sink_ptr_value=sink_ptr_value,
+            dtype=dtype,
+            seed=42,
+        )
+
+    for case in _VIRTUAL_SINK_CASES:
+        test_batch_prefill_virtual_sink(*case)
+
+    for case in _HD128_BF16_PS128_CASES:
+        test_batch_prefill_hd128_bf16_page128_asm(*case)
+
+    for qo_len, with_sink, (causal, window) in itertools.product(
+        [1, 4], [False, True], _FULL_ATTENTION_CASES
+    ):
+        test_batch_prefill_full_attention(qo_len, with_sink, causal, window)
+
+    if get_gfx_runtime() == "gfx950":
+        test_batch_prefill_flydsl_gate()
+        flydsl_rows = [
+            test_batch_prefill_flydsl(
+                3,
+                args.seqlen,
+                args.seqlen,
+                page,
+                hq,
+                hk,
+                head_dim,
+                causal,
+                cap,
+                dtype,
+                quant,
+                return_lse,
+            )
+            for page, causal, cap, dtype, quant, (hq, hk), head_dim, return_lse in (
+                itertools.product(
+                    args.pagesize,
+                    args.causal,
+                    args.logits_soft_cap,
+                    args.dtype,
+                    _FLYDSL_BATCH_PREFILL_QUANTS,
+                    _FLYDSL_BATCH_PREFILL_HEADS,
+                    _FLYDSL_BATCH_PREFILL_HEAD_DIMS,
+                    args.return_lse,
+                )
+            )
+            # fp8 has a bf16 output, and its hd256 page 64 goes to the ASM kernel.
+            if quant == "none"
+            or (dtype == torch.bfloat16 and (head_dim, page) != (256, 64))
+        ]
+        aiter.logger.info(
+            "FlyDSL vs CK batch prefill (markdown):\n%s",
+            pd.DataFrame(flydsl_rows).to_markdown(index=False),
+        )
+    else:
+        aiter.logger.warning(
+            "%s: the FlyDSL batch prefill path is gfx950-only; skipping its checks",
+            get_gfx_runtime(),
+        )

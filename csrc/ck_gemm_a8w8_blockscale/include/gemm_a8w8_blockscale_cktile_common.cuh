@@ -25,6 +25,8 @@
 #include "ck_tile/ops/gemm.hpp"
 #include "ck_tile/ops/gemm_quant.hpp"
 
+#include "gemm_a8w8_blockscale_splitk_reduce.cuh"
+
 using TILE_FP32 = float;
 using TILE_FP16 = ck_tile::half_t;
 using TILE_BF16 = ck_tile::bf16_t;
@@ -60,7 +62,8 @@ template <ck_tile::index_t M_Tile,
           bool TransposeC                          = false,
           bool UsePersistentKernel                 = false,
           ck_tile::GemmPipelineScheduler Scheduler = ck_tile::GemmPipelineScheduler::Intrawave,
-          int BlockPerCu                           = 1>
+          int BlockPerCu                           = 1,
+          bool AQRowMajor                          = false>
 struct CreateTileGemmConfig
 {
     static constexpr ck_tile::index_t M_Tile_v                  = M_Tile;
@@ -77,6 +80,7 @@ struct CreateTileGemmConfig
     static constexpr bool UsePersistentKernel_v                 = UsePersistentKernel;
     static constexpr ck_tile::GemmPipelineScheduler Scheduler_v = Scheduler;
     static constexpr int BlockPerCu_v                           = BlockPerCu;
+    static constexpr bool AQRowMajor_v                          = AQRowMajor;
 };
 
 template <ck_tile::index_t M_Tile,
@@ -92,7 +96,8 @@ template <ck_tile::index_t M_Tile,
           bool TransposeC                          = false,
           bool UsePersistentKernel                 = false,
           ck_tile::GemmPipelineScheduler Scheduler = ck_tile::GemmPipelineScheduler::Intrawave,
-          int BlockPerCu                           = 1>
+          int BlockPerCu                           = 1,
+          bool AQRowMajor                          = false>
 using TileGemmConfig = CreateTileGemmConfig<M_Tile,
                                             N_Tile,
                                             K_Tile,
@@ -106,7 +111,21 @@ using TileGemmConfig = CreateTileGemmConfig<M_Tile,
                                             TransposeC,
                                             UsePersistentKernel,
                                             Scheduler,
-                                            BlockPerCu>;
+                                            BlockPerCu,
+                                            AQRowMajor>;
+
+// K batch blockIdx.z writes its partial to its own [M, N] slice of C, so every
+// element has a single writer.
+template <typename Kernel>
+struct SplitKPartialsKernel : Kernel
+{
+    CK_TILE_DEVICE void operator()(typename Kernel::KernelArgs kargs) const
+    {
+        kargs.c_ptr = static_cast<typename Kernel::CDataType*>(kargs.c_ptr) +
+                      static_cast<ck_tile::long_index_t>(blockIdx.z) * kargs.M * kargs.N;
+        Kernel::operator()(kargs);
+    }
+};
 
 template <typename QDataType,
           typename OutDataType,
@@ -114,16 +133,20 @@ template <typename QDataType,
           bool PadN,
           bool PadK,
           bool PreshuffleB,
+          bool SplitKPartials,
           bool UseDoubleSmemBuffer = PreshuffleB>
-void TileGemmComputeImpl(ck_tile::QuantGemmHostArgs& args)
+void TileGemmComputeImpl(ck_tile::QuantGemmHostArgs& args, ck_tile::index_t grid_k_batch)
 {
 
     static constexpr ck_tile::QuantType QuantMode = ck_tile::QuantType::ABQuantGrouped;
     static constexpr bool transpose_c             = BQuantGroupSize::kN == 128;
-    static constexpr bool eight_warps =
+    static constexpr bool eight_waves =
         BQuantGroupSize::kN == 128 &&
         (GemmConfig::M_Warp_v * GemmConfig::N_Warp_v * GemmConfig::K_Warp_v == 8) &&
         GemmConfig::K_Warp_Tile_v == 128;
+    // When AQRowMajor is true for an 8-warp config, the kernel reads x_scale
+    // in row-major layout natively, avoiding the host-side transpose.
+    static constexpr bool aq_col_major = eight_waves && !GemmConfig::AQRowMajor_v;
 
     using GemmShape = ck_tile::TileGemmShape<
         ck_tile::sequence<GemmConfig::M_Tile_v, GemmConfig::N_Tile_v, GemmConfig::K_Tile_v>,
@@ -145,7 +168,7 @@ void TileGemmComputeImpl(ck_tile::QuantGemmHostArgs& args)
         BLayout,
         CLayout,
         QuantMode,
-        std::conditional_t<eight_warps, AQLayout_8Warps, AQLayout>,
+        std::conditional_t<aq_col_major, AQLayout_8Warps, AQLayout>,
         BQLayout,
         transpose_c,
         UseDoubleSmemBuffer>;
@@ -158,15 +181,13 @@ void TileGemmComputeImpl(ck_tile::QuantGemmHostArgs& args)
                                                                  ComputeDataType>;
 
     using BaseGemmPipeline = std::conditional_t<
-        eight_warps,
+        eight_waves,
         ck_tile::BaseGemmPipelineAgBgCrCompV3<GemmPipelineProblem>,
         ck_tile::BaseWeightPreshufflePipelineAGmemBGmemCRegV2<GemmPipelineProblem>>;
 
-    // const ck_tile::index_t K_split =
-    //     (args.K + GemmConfig::K_Tile_v - 1) / GemmConfig::K_Tile_v * GemmConfig::K_Tile_v;
-    // const ck_tile::index_t num_loop    = TilePartitioner::GetLoopNum(K_split);
-    // const bool has_hot_loop            = BaseGemmPipeline::BlockHasHotloop(num_loop);
-    const ck_tile::index_t K_split  = ck_tile::integer_least_multiple(args.K, GemmConfig::K_Tile_v);
+    // Each split runs its own K range, so pick the pipeline from the per-split loop count.
+    const ck_tile::index_t k_grain  = args.k_batch * GemmConfig::K_Tile_v;
+    const ck_tile::index_t K_split  = (args.K + k_grain - 1) / k_grain * GemmConfig::K_Tile_v;
     const ck_tile::index_t num_loop = TilePartitioner::GetLoopNum(K_split);
     const bool has_hot_loop         = BaseGemmPipeline::BlockHasHotloop(num_loop);
     const ck_tile::TailNumber tail_num = BaseGemmPipeline::GetBlockLoopTailNum(num_loop);
@@ -191,11 +212,13 @@ void TileGemmComputeImpl(ck_tile::QuantGemmHostArgs& args)
                                                                     tail_number_v>;
 
         using GemmPipeline = std::conditional_t<
-            eight_warps,
-            ck_tile::ABQuantGemmPipelineAgBgCrEightWarps<PipelineProblem>,
+            eight_waves,
+            ck_tile::ABQuantGemmPipelineAgBgCrEightWaves<PipelineProblem>,
             std::conditional_t<UseDoubleSmemBuffer && PreshuffleB,
                                ck_tile::WPABQuantBPipelineAgBgCrV2<PipelineProblem>,
                                ck_tile::ABQuantGemmPipelineAgBgCrCompV3<PipelineProblem>>>;
+        static_assert(!GemmConfig::TiledMMAPermuteN_v,
+                      "TiledMMAPermuteN=true requires PermuteNEpilogue, not CShuffleEpilogue");
         using GemmEpilogue = ck_tile::CShuffleEpilogue<
             ck_tile::CShuffleEpilogueProblem<ADataType,
                                              BDataType,
@@ -215,29 +238,25 @@ void TileGemmComputeImpl(ck_tile::QuantGemmHostArgs& args)
                                              transpose_c,
                                              1,
                                              false,
-                                             1,
-                                             GemmConfig::TiledMMAPermuteN_v>>;
+                                             1>>;
 
-        using Kernel =
+        using BaseKernel =
             ck_tile::QuantGemmKernel<TilePartitioner, GemmPipeline, GemmEpilogue, QuantMode>;
+        using Kernel =
+            std::conditional_t<SplitKPartials, SplitKPartialsKernel<BaseKernel>, BaseKernel>;
 
         auto kargs = Kernel::MakeKernelArgs(args);
 
-        const dim3 grids  = Kernel::GridSize(args.M, args.N, args.k_batch);
+        const dim3 grids  = Kernel::GridSize(args.M, args.N, grid_k_batch);
         const dim3 blocks = Kernel::BlockSize();
-
-        if(args.k_batch != 1)
-        {
-            throw std::runtime_error("split-k is not supported yet!");
-        }
 
         if(!Kernel::IsSupportedArgument(kargs))
         {
             throw std::runtime_error("Wrong! Arguments not supported! Skipping gemm!\n");
         }
-        using k_attr_t = ck_tile::kernel_attr<eight_warps>;
+        using k_attr_t = ck_tile::kernel_attr<eight_waves>;
         ck_tile::launch_kernel(
-            ck_tile::stream_config{nullptr /*stream_id*/, false /*time_kernel*/, 1 /*log_level*/},
+            ck_tile::stream_config{at::hip::getCurrentHIPStream() /*stream_id*/, false /*time_kernel*/, 1 /*log_level*/},
             ck_tile::make_kernel<GemmConfig::BlockPerCu_v, k_attr_t>(
                 Kernel{}, grids, blocks, 0, kargs));
     };
@@ -245,27 +264,55 @@ void TileGemmComputeImpl(ck_tile::QuantGemmHostArgs& args)
     BaseGemmPipeline::TailHandler(Run, has_hot_loop, tail_num);
 }
 
-template <typename QDataType, typename OutDataType, typename GemmConfig, bool PreshuffleB>
-void TileGemmCompute(ck_tile::QuantGemmHostArgs& args)
+template <typename QDataType,
+          typename OutDataType,
+          typename GemmConfig,
+          bool PreshuffleB,
+          bool SplitKPartials = false>
+void TileGemmCompute(ck_tile::QuantGemmHostArgs& args, ck_tile::index_t grid_k_batch)
 {
     const bool pad_n = (args.N % BQuantGroupSize::kN != 0);
     const bool pad_k = (args.K % AQuantGroupSize::kK != 0);
 
     if(pad_n && pad_k)
     {
-        TileGemmComputeImpl<QDataType, OutDataType, GemmConfig, true, true, PreshuffleB>(args);
+        TileGemmComputeImpl<QDataType,
+                            OutDataType,
+                            GemmConfig,
+                            true,
+                            true,
+                            PreshuffleB,
+                            SplitKPartials>(args, grid_k_batch);
     }
     else if(pad_n && !pad_k)
     {
-        TileGemmComputeImpl<QDataType, OutDataType, GemmConfig, true, false, PreshuffleB>(args);
+        TileGemmComputeImpl<QDataType,
+                            OutDataType,
+                            GemmConfig,
+                            true,
+                            false,
+                            PreshuffleB,
+                            SplitKPartials>(args, grid_k_batch);
     }
     else if(!pad_n && pad_k)
     {
-        TileGemmComputeImpl<QDataType, OutDataType, GemmConfig, false, true, PreshuffleB>(args);
+        TileGemmComputeImpl<QDataType,
+                            OutDataType,
+                            GemmConfig,
+                            false,
+                            true,
+                            PreshuffleB,
+                            SplitKPartials>(args, grid_k_batch);
     }
     else
     {
-        TileGemmComputeImpl<QDataType, OutDataType, GemmConfig, false, false, PreshuffleB>(args);
+        TileGemmComputeImpl<QDataType,
+                            OutDataType,
+                            GemmConfig,
+                            false,
+                            false,
+                            PreshuffleB,
+                            SplitKPartials>(args, grid_k_batch);
     }
 }
 
@@ -275,18 +322,49 @@ __forceinline__ torch::Tensor gemm_a8w8_blockscale_cktile_impl(torch::Tensor& XQ
                                                                torch::Tensor& x_scale,
                                                                torch::Tensor& w_scale,
                                                                torch::Tensor& Y,
-                                                               bool PreshuffleB)
+                                                               bool PreshuffleB,
+                                                               int k_batch = 1)
 {
     // check
     TORCH_CHECK(XQ.dtype() == WQ.dtype(), "Weights and activations should have the same dtype!");
     TORCH_CHECK(x_scale.dtype() == w_scale.dtype(), "Scales should have the same dtype!");
+
+    TORCH_CHECK(XQ.stride(-1) == 1,
+                "CKTile blockscale GEMM: XQ inner dim must be contiguous, "
+                "got strides=[",
+                XQ.stride(0),
+                ",",
+                XQ.stride(1),
+                "]");
+    TORCH_CHECK(WQ.stride(-1) == 1,
+                "CKTile blockscale GEMM: WQ inner dim must be contiguous, "
+                "got strides=[",
+                WQ.stride(0),
+                ",",
+                WQ.stride(1),
+                "]");
+    TORCH_CHECK(Y.stride(-1) == 1,
+                "CKTile blockscale GEMM: Y inner dim must be contiguous, "
+                "got strides=[",
+                Y.stride(0),
+                ",",
+                Y.stride(1),
+                "]");
 
     // M, N, K
     const int M = XQ.size(0);
     const int N = WQ.size(0);
     const int K = XQ.size(1);
 
-    const bool eight_warps =
+    // Whether this kernel configuration uses column-major AQ layout,
+    // requiring a host-side transpose of x_scale.
+    constexpr bool aq_col_major =
+        BQuantGroupSize::kN == 128 &&
+        (GemmInstance::M_Warp_v * GemmInstance::N_Warp_v * GemmInstance::K_Warp_v == 8) &&
+        GemmInstance::K_Warp_Tile_v == 128 &&
+        !GemmInstance::AQRowMajor_v;
+
+    constexpr bool eight_waves =
         BQuantGroupSize::kN == 128 &&
         (GemmInstance::M_Warp_v * GemmInstance::N_Warp_v * GemmInstance::K_Warp_v == 8) &&
         GemmInstance::K_Warp_Tile_v == 128;
@@ -295,19 +373,46 @@ __forceinline__ torch::Tensor gemm_a8w8_blockscale_cktile_impl(torch::Tensor& XQ
     ck_tile::QuantGemmHostArgs args;
     args.a_ptr = XQ.data_ptr();
 
-    if(eight_warps && !PreshuffleB)
+    // Declared at function scope so the transposed tensor stays alive
+    // through the async kernel launch.
+    torch::Tensor x_scale_t = x_scale;
+
+    if constexpr(aq_col_major)
     {
-        torch::Tensor x_scale_t = x_scale.transpose(0, 1).contiguous().view(x_scale.sizes());
-        args.aq_ptr             = x_scale_t.data_ptr();
+        // 8-warp ColumnMajor AQ: transpose x_scale to col-major
+        if(!PreshuffleB)
+        {
+            x_scale_t   = x_scale.transpose(0, 1).contiguous().view(x_scale.sizes());
+            args.aq_ptr = x_scale_t.data_ptr();
+        }
+        else
+        {
+            args.aq_ptr = x_scale.data_ptr();
+        }
     }
-    else if(!eight_warps && PreshuffleB)
+    else if constexpr(!eight_waves)
     {
-        torch::Tensor x_scale_t =
-            x_scale.view({x_scale.size(1), x_scale.size(0)}).transpose(0, 1).contiguous();
-        args.aq_ptr = x_scale_t.data_ptr();
+        if(PreshuffleB)
+        {
+            TORCH_CHECK(x_scale.is_contiguous() ||
+                            (x_scale.stride(0) == 1 && x_scale.stride(1) == x_scale.size(0)),
+                        "CKTile blockscale GEMM: x_scale must be column-major [M, K/128] "
+                        "(contiguous or strides=[1, M]), got strides=[",
+                        x_scale.stride(0),
+                        ",",
+                        x_scale.stride(1),
+                        "]");
+            x_scale_t   = x_scale.as_strided(x_scale.sizes(), {1, x_scale.size(0)}).contiguous();
+            args.aq_ptr = x_scale_t.data_ptr();
+        }
+        else
+        {
+            args.aq_ptr = x_scale.data_ptr();
+        }
     }
     else
     {
+        // 8-warp RowMajor AQ: use x_scale directly, no transpose needed
         args.aq_ptr = x_scale.data_ptr();
     }
 
@@ -315,8 +420,7 @@ __forceinline__ torch::Tensor gemm_a8w8_blockscale_cktile_impl(torch::Tensor& XQ
     args.bq_ptr = w_scale.data_ptr();
     args.c_ptr  = Y.data_ptr();
 
-    // split-k is not supported yet for tile quant gemm, set k_batch to 1
-    args.k_batch = 1;
+    args.k_batch = k_batch;
     args.M       = M;
     args.N       = N;
     args.K       = K;
@@ -325,13 +429,15 @@ __forceinline__ torch::Tensor gemm_a8w8_blockscale_cktile_impl(torch::Tensor& XQ
     const int BQK = ck_tile::integer_divide_ceil(K, BQuantGroupSize::kK);
     const int BQN = ck_tile::integer_divide_ceil(N, BQuantGroupSize::kN);
 
-    const int stride_A = K;
-    const int stride_B = K;
-    const int stride_C = N;
-    // const int stride_AQ = AQK;
-    const int stride_AQ = eight_warps ? M    // Col-Major
-                                      : AQK; // Row-Major
-    const int stride_BQ = BQK;
+    // Read leading-dimension strides from tensor metadata instead of
+    // assuming dense layout.  vLLM's _maybe_pad_fp8_weight can produce
+    // row-major tensors whose leading-dimension stride exceeds the
+    // logical column count (e.g. shape [N,K] with stride [K+pad, 1]).
+    const int stride_A  = XQ.stride(0);
+    const int stride_B  = WQ.stride(0);
+    const int stride_C  = Y.stride(0);
+    const int stride_AQ = aq_col_major ? M : static_cast<int>(x_scale_t.stride(0));
+    const int stride_BQ = w_scale.stride(0);
 
     args.QK_A      = AQK;
     args.QK_B      = BQK;
@@ -341,14 +447,56 @@ __forceinline__ torch::Tensor gemm_a8w8_blockscale_cktile_impl(torch::Tensor& XQ
     args.stride_AQ = stride_AQ;
     args.stride_BQ = stride_BQ;
 
+    // More than two K batches on gfx950: each batch writes an FP32 partial to its
+    // own workspace slice and the partials are reduced in batch order, so the
+    // output does not depend on atomic arrival order. A workspace over 2 GB
+    // falls back to the atomic path, as in the CK path.
+    if(aiter_blockscale::use_splitk_partials(k_batch) &&
+       static_cast<int64_t>(k_batch) * M * N * sizeof(float) <= INT32_MAX)
+    {
+        // Equal K ranges on plain B: run each batch as its own K=K/k_batch GEMM
+        // (k_batch=1 in the kernel, so the epilogue stores instead of adding).
+        // The batch index still comes from blockIdx.z. Otherwise the batches add
+        // into a zeroed slice, one writer per element.
+        const bool store_partials = !PreshuffleB && K % (k_batch * GemmInstance::K_Tile_v) == 0;
+        auto ws = aiter_blockscale::splitk_workspace(Y, k_batch, M, N, /*zeroed=*/!store_partials);
+        args.c_ptr    = ws.data_ptr();
+        args.stride_C = N;
+        if(store_partials)
+        {
+            // QK_A/QK_B stay the full group counts: the kernel uses them as the
+            // scale extents and the BQ stride, offset by blockIdx.z * K groups.
+            args.K       = K / k_batch;
+            args.k_batch = 1;
+        }
+        if(PreshuffleB)
+        {
+            TileGemmCompute<QDataType, TILE_FP32, GemmInstance, true, true>(args, k_batch);
+        }
+        else
+        {
+            TileGemmCompute<QDataType, TILE_FP32, GemmInstance, false, true>(args, k_batch);
+        }
+        aiter_blockscale::splitk_reduce(ws, Y, k_batch, M, N);
+        return Y;
+    }
+
+    // Split-K uses atomic_add into C; zero the output buffer first.
+    // Use zero_() so all rows are cleared regardless of the leading-dimension
+    // stride (e.g. padded tensors produced by vLLM's _maybe_pad_fp8_weight).
+    if(k_batch > 1)
+    {
+        Y.zero_();
+    }
+
     // do tile GEMM
     if(PreshuffleB)
     {
-        TileGemmCompute<QDataType, OutDataType, GemmInstance, true>(args);
+        TileGemmCompute<QDataType, OutDataType, GemmInstance, true>(args, k_batch);
     }
     else
     {
-        TileGemmCompute<QDataType, OutDataType, GemmInstance, false>(args);
+        TileGemmCompute<QDataType, OutDataType, GemmInstance, false>(args, k_batch);
     }
 
     return Y;

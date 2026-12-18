@@ -1,11 +1,8 @@
 // SPDX-License-Identifier: MIT
 // Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
-#include "aiter_hip_common.h"
-#include "py_itfs_common.h"
-#include <ATen/hip/HIPContext.h>
-#include <ATen/hip/impl/HIPGuardImplMasqueradingAsCUDA.h>
-#include <torch/all.h>
+#include "aiter_tensor.h"
 #include "asm_topksoftmax_configs.hpp"
+#include <memory>
 
 struct __attribute__((packed)) KernelArgs
 {
@@ -51,7 +48,7 @@ std::pair<std::string, int> get_heuristic_kernel_topksoftmax(std::string arch_id
         }
     }
 
-    TORCH_CHECK(!kernelName.empty(),
+    AITER_CHECK(!kernelName.empty(),
     __func__,
     ": cannot get heuristic kernel!"
     " arch_id:", arch_id,
@@ -62,31 +59,49 @@ std::pair<std::string, int> get_heuristic_kernel_topksoftmax(std::string arch_id
     return {kernelName, subm};
 }
 
-void topk_softmax_asm(torch::Tensor& topk_weights,         // [num_tokens, topk]
-                      torch::Tensor& topk_indices,         // [num_tokens, topk]
-                      torch::Tensor& token_expert_indices, // [num_tokens, topk]
-                      torch::Tensor& gating_output,        // [num_tokens, num_experts]
-                      bool need_renorm)
+AITER_C_ITFS
+void topk_softmax_asm(aiter_tensor_t* topk_weights,         // [num_tokens, topk]
+                      aiter_tensor_t* topk_indices,         // [num_tokens, topk]
+                      aiter_tensor_t* token_expert_indices, // [num_tokens, topk]
+                      aiter_tensor_t* gating_output,        // [num_tokens, num_experts]
+                      int need_renorm, hipStream_t stream)
 {
     std::string arch_id = get_gpu_arch();
-    const uint num_experts = gating_output.size(-1);
-    const uint num_tokens  = gating_output.numel() / num_experts;
-    const uint topk        = topk_weights.size(-1);
-    const uint out_stride  = topk_weights.stride(0);
+    const uint num_experts = gating_output->size(-1);
+    const uint num_tokens  = gating_output->numel() / num_experts;
+    const uint topk        = topk_weights->size(-1);
+    const uint out_stride  = topk_weights->stride(0);
     const uint MAX_SUBM    = num_tokens < 10000 ? 4 : 12;
     std::string dtype;
-    if(gating_output.dtype() == at::ScalarType::Float)
+    if(gating_output->dtype() == AITER_DTYPE_fp32)
         dtype = "fp32";
-    else if(gating_output.dtype() == at::ScalarType::BFloat16)
+    else if(gating_output->dtype() == AITER_DTYPE_bf16)
         dtype = "bf16";
     else
-        TORCH_CHECK(false, __func__, ": unsupport gating_output dtype:", gating_output.scalar_type());
+        AITER_CHECK(false, __func__, ": unsupport gating_output dtype:", AiterDtype_to_str(gating_output->dtype()));
+
+    // args.out_stride below multiplies by a hard-coded 4 bytes per element, and
+    // the kernel writes 32-bit ids and weights. A wider caller buffer is
+    // therefore partially written rather than rejected.
+    AITER_CHECK(topk_weights->dtype() == AITER_DTYPE_fp32,
+                __func__,
+                ": topk_weights must be float32, got ",
+                AiterDtype_to_str(topk_weights->dtype()));
+    AITER_CHECK(topk_indices->dtype() == AITER_DTYPE_i32,
+                __func__,
+                ": topk_indices must be int32, got ",
+                AiterDtype_to_str(topk_indices->dtype()));
+    // token_expert_indices is accepted but never forwarded into KernelArgs
+    // below (only ptr_T/ptr_W/ptr_A are) -- this kernel neither reads nor
+    // writes it, so no dtype contract applies to it here. The existing
+    // test_asm case discards this buffer explicitly ("Not used. Will be
+    // used in the future.").
 
     KernelArgs args;
     size_t arg_size = sizeof(args);
-    args.ptr_T      = (void*)topk_indices.data_ptr();
-    args.ptr_W      = (void*)topk_weights.data_ptr();
-    args.ptr_A      = (void*)gating_output.data_ptr();
+    args.ptr_T      = topk_indices->ptr;
+    args.ptr_W      = topk_weights->ptr;
+    args.ptr_A      = gating_output->ptr;
 
     args.batch       = num_tokens;
     args.expert      = num_experts;
@@ -95,7 +110,7 @@ void topk_softmax_asm(torch::Tensor& topk_weights,         // [num_tokens, topk]
     args.out_stride  = out_stride * 4;
 
     CFG* config_map = &cfg_topksoftmax;
-    static std::unordered_map<std::string, std::unique_ptr<AiterAsmKernel>> impl_ptr_map;
+    static SynchronizedCache<std::string_view, AiterAsmKernel> impl_ptr_map;
     AiterAsmKernel* impl_ptr = nullptr;
     auto [kernelName, subm] = get_heuristic_kernel_topksoftmax(arch_id, dtype, MAX_SUBM, num_experts, topk, config_map);
 
@@ -105,21 +120,18 @@ void topk_softmax_asm(torch::Tensor& topk_weights,         // [num_tokens, topk]
         const auto& cfg     = it->second;
         const char* name    = cfg.knl_name.c_str();
         const char* co_name = cfg.co_name.c_str();
-        auto result         = impl_ptr_map.emplace(name, nullptr);
-        if(result.second)
-        {
-            result.first->second = std::make_unique<AiterAsmKernel>(name, co_name);
-        }
-        impl_ptr = result.first->second.get();
+
+        impl_ptr =
+            &impl_ptr_map.get_or_create(name, [&]() { return AiterAsmKernel(name, co_name); });
     }
     else
-        TORCH_CHECK(false, __func__, " not find kernel " + kernelName);
+        AITER_CHECK(false, __func__, " not find kernel " + kernelName);
 
-    const at::hip::OptionalHIPGuardMasqueradingAsCUDA device_guard(device_of(gating_output));
-    const hipStream_t stream = at::hip::getCurrentHIPStream();
+
+    const HipDeviceGuard device_guard(gating_output->device_id);
 
     uint gdx = (num_tokens + subm - 1) / subm;
-    TORCH_CHECK(gdx >> 31 == 0, "num_tokens too large: ", num_tokens);
+    AITER_CHECK(gdx >> 31 == 0, "num_tokens too large: ", num_tokens);
     impl_ptr->launch_kernel({&args,
                              &arg_size,
                              static_cast<int>(gdx), // gdx

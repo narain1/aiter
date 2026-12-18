@@ -1,4 +1,42 @@
-from typing import List, Dict, Tuple
+# ck-tile fmha generate.py target for each gfx9 build arch that has a
+# validated CK FMHA kernel set. Keep this list explicit: an arch that is not
+# in the list keeps the generate.py default.
+_CK_FMHA_GFX9_TARGETS = {
+    "gfx942": "gfx942",
+    "gfx950": "gfx950",
+}
+
+
+def _ck_targets_flag() -> str:
+    """Return the ``--targets`` option for ck-tile's fmha ``generate.py``.
+
+    ck-tile's ``generate.py`` defaults to ``--targets gfx9,gfx950``. For a
+    non-gfx9 arch (gfx10/11/12), this default gives an empty kernel set, and
+    ``mha_fwd`` fails at dispatch with "invalid argument for fmha_fwd". Thus,
+    when ``get_gfx()`` gives a non-gfx9 arch, return that arch. ``get_gfx()``
+    gives the build arch, not the arch of the live GPU: the last arch in
+    GPU_ARCHS, or the detected arch for "native".
+
+    For a gfx9 arch, the default also generates the instances of the gfx9
+    target that is not built. hipcc compiles only for the build archs
+    (GPU_ARCHS, or the detected arch for "native"), so these instances cannot
+    run, but they add build time. When all build archs are in
+    ``_CK_FMHA_GFX9_TARGETS``, return only their targets. For other build
+    archs, and when the arch detection fails, return "" to keep the default.
+    """
+    try:
+        from chip_info import get_gfx, get_gfx_list
+
+        gfx = get_gfx()
+        build_archs = get_gfx_list()
+    except Exception:  # noqa: BLE001
+        return ""
+    if not gfx.startswith("gfx9"):
+        return f" --targets {gfx}"
+    targets = [_CK_FMHA_GFX9_TARGETS.get(arch) for arch in build_archs]
+    if not targets or None in targets:
+        return ""
+    return " --targets " + ",".join(dict.fromkeys(targets))
 
 
 def compose_mha_fwd_variant_suffix_and_filter(
@@ -11,7 +49,7 @@ def compose_mha_fwd_variant_suffix_and_filter(
     dropout_zero: bool,
     skip_zero: bool,
     has_qscale: bool,
-) -> Tuple[str, str]:
+) -> tuple[str, str]:
     dtype_token = f"_{dtype}"
     logits_token = "_logits" if logits_positive else "_nlogits"
     if has_bias:
@@ -77,9 +115,9 @@ def _parse_mha_varlen_fwd_md_name(md_name: str):
 
 
 def get_mha_varlen_prebuild_variants_by_names(
-    md_names: List[str], ck_dir: str, receipt: int = 200
-) -> List[Dict]:
-    variants: List[Dict] = []
+    md_names: list[str], ck_dir: str, receipt: int = 200
+) -> list[dict]:
+    variants: list[dict] = []
     for md_name in md_names:
         (
             dtype,
@@ -104,8 +142,8 @@ def get_mha_varlen_prebuild_variants_by_names(
             has_qscale=has_qscale,
         )
         blob_gen_cmd = [
-            f"{ck_dir}/example/ck_tile/01_fmha/generate.py -d fwd --receipt {receipt} --filter {filter_pattern} --output_dir {{}}",
-            f'{ck_dir}/example/ck_tile/01_fmha/generate.py -d fwd_splitkv --receipt {receipt} --filter " @ " --output_dir {{}}',
+            f"{ck_dir}/example/ck_tile/01_fmha/generate.py -d fwd --receipt {receipt} --filter {filter_pattern} --output_dir {{}}{_ck_targets_flag()}",
+            f'{ck_dir}/example/ck_tile/01_fmha/generate.py -d fwd_splitkv --receipt {receipt} --filter " @ " --output_dir {{}}{_ck_targets_flag()}',
         ]
         variants.append(
             {"md_name": f"mha_varlen_fwd{suffix}", "blob_gen_cmd": blob_gen_cmd}

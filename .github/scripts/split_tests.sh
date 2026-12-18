@@ -8,20 +8,23 @@
 # Parameters:
 #   --shards N     number of shards (required)
 #   --test-type TYPE test type, default aiter
+#   --select-file F  only shard test files listed in F (one per line)
 #   --dry-run      only output allocation plan, do not execute
 #   -v             Pytest's -v option, no effect
-# Exit code: always 0
+# Exit code: 0 on success, 1 for invalid arguments or selected paths
 
 set -euo pipefail
 
 SHARDS=0
 TEST_TYPE="aiter"
 DRY_RUN=0
+SELECT_FILE=""
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --shards) SHARDS="$2"; shift 2 ;;
         --test-type) TEST_TYPE="$2"; shift 2 ;;
+        --select-file) SELECT_FILE="$2"; shift 2 ;;
         --dry-run) DRY_RUN=1; shift ;;
         -v|--verbose) shift ;; # compatibility, ignore
         *)
@@ -50,7 +53,44 @@ TEST_DIR="${TEST_DIR%/}"
 # scan test files in TEST_DIR
 # ------------------------------
 if [[ "$TEST_TYPE" == "aiter" ]]; then
-    mapfile -t ALL_FILES < <(find "$TEST_DIR" -maxdepth 1 -name 'test_*.py' -type f | LC_ALL=C sort)
+    mapfile -t ALL_FILES < <(
+        {
+            find "$TEST_DIR" -maxdepth 1 -name 'test_*.py' -type f
+            printf '%s\n' \
+                "$TEST_DIR/tuning_tests/test_csv_validation.py" \
+                "$TEST_DIR/tuning_tests/test_config_shape_collision.py" \
+                "$TEST_DIR/tuning_tests/test_fast_tuning.py" \
+                "$TEST_DIR/tuning_tests/test_fhmoe_tuner.py" \
+                "$TEST_DIR/tuning_tests/test_mixed_mxfp_tuning.py" \
+                "$TEST_DIR/flydsl_tests/test_flydsl_allreduce_policy.py" \
+                "$TEST_DIR/flydsl_tests/test_flydsl_allreduce_rank_agreement.py" \
+                "$TEST_DIR/flydsl_tests/test_flydsl_quick_allreduce_codec.py" \
+                "$TEST_DIR/flydsl_tests/test_gemm2_valid_token_count.py" \
+                "$TEST_DIR/flydsl_tests/test_flydsl_gemm_a16w16_ring.py" \
+                "$TEST_DIR/flydsl_tests/test_flydsl_gemm_a16w16_cat_x_ring.py" \
+                "$TEST_DIR/cpp/test_pa_decode_gluon_aot.py" \
+                "$TEST_DIR/tuning_tests/test_mp_tuner_fault.py" \
+                "$TEST_DIR/tuning_tests/test_dispatch_verification.py" \
+                "$TEST_DIR/tuning_tests/test_compare_logic.py" \
+                "$TEST_DIR/tuning_tests/test_mp_tuner_logic.py" \
+                "$TEST_DIR/tuning_tests/test_tuner_infra.py" \
+                "tests/test_mega_moe_gfx1250_recipe.py" \
+                "tests/test_mega_moe_gfx950_route_plan.py" \
+                "tests/test_mha_recipes.py" \
+                "tests/test_flydsl_aot_cache.py" \
+                "tests/test_flydsl_aot_launch.py" \
+                "tests/test_mori_sdma_bitcode.py" \
+                "tests/test_ar_rmsnorm_routing.py" \
+                "tests/test_flydsl_pull_mxfp8_ready.py" \
+                "tests/test_multigpu_args.py"
+            # aiter.moev2's regression suite: legacy against v2 on simulated arches,
+            # needing the built package but no particular GPU (aiter_test.sh runs
+            # tests/ through pytest). aiter.moev2 is under development (not graduated):
+            # coordinate changes with its owners (@qli88), see aiter/moev2/README.md.
+            find tests -maxdepth 1 -type f \
+                \( -name 'test_moev2_*.py' -o -name 'test_moe_dispatch_snapshot.py' \)
+        } | LC_ALL=C sort -u
+    )
 elif [[ "$TEST_TYPE" == "triton" ]]; then
     mapfile -t ALL_FILES < <(find "$TEST_DIR" -name 'test_*.py' -type f | LC_ALL=C sort)
 fi
@@ -59,118 +99,96 @@ if [[ ${#ALL_FILES[@]} -eq 0 ]]; then
     exit 1
 fi
 
+# Apply the optional selection before sharding.
+if [[ -n "$SELECT_FILE" ]]; then
+    if [[ ! -f "$SELECT_FILE" ]]; then
+        echo "Selection file not found: $SELECT_FILE" >&2
+        exit 1
+    fi
+    declare -A SELECTED=()
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        [[ -n "$line" ]] && SELECTED["$line"]=1
+    done < "$SELECT_FILE"
+    FILTERED=()
+    for f in "${ALL_FILES[@]}"; do
+        if [[ -n "${SELECTED[$f]:-}" ]]; then
+            FILTERED+=("$f")
+            unset "SELECTED[$f]"
+        fi
+    done
+    # Never silently drop a path the selector asked to run.
+    if [[ ${#SELECTED[@]} -gt 0 ]]; then
+        echo "Selection lists paths that are not test files under ${TEST_DIR}:" >&2
+        for f in "${!SELECTED[@]}"; do echo "  ${f}" >&2; done
+        exit 1
+    fi
+    echo "Test selection: ${#FILTERED[@]} of ${#ALL_FILES[@]} test files selected."
+    if [[ ${#FILTERED[@]} -eq 0 ]]; then
+        echo "Selection is empty — writing ${SHARDS} empty shard lists."
+        if [[ $DRY_RUN -eq 0 ]]; then
+            for ((s=0; s < SHARDS; s++)); do
+                : > "${TEST_TYPE}_shard_${s}.list"
+            done
+        fi
+        exit 0
+    fi
+    ALL_FILES=("${FILTERED[@]}")
+fi
+
 # ------------------------------
 # FILE_TIMES (seconds), unknown files default 15
 # ------------------------------
+DEFAULT_TEST_TIME=15
 declare -A FILE_TIMES
+TIMES_FILE=".github/split-test-times/${TEST_TYPE}.tsv"
+
 if [[ "$TEST_TYPE" == "aiter" ]]; then
     echo "Aiter test files:"
-    FILE_TIMES[op_tests/test_fused_qk_norm_mrope_cache_quant.py]=1017
-    FILE_TIMES[op_tests/test_mla.py]=737
-    FILE_TIMES[op_tests/test_mha.py]=715
-    FILE_TIMES[op_tests/test_mha_varlen.py]=620
-    FILE_TIMES[op_tests/test_batch_prefill.py]=596
-    FILE_TIMES[op_tests/test_mla_sparse.py]=557
-    FILE_TIMES[op_tests/test_pa.py]=524
-    FILE_TIMES[op_tests/test_fused_qk_norm_rope_cache_quant.py]=401
-    FILE_TIMES[op_tests/test_rope.py]=387
-    FILE_TIMES[op_tests/test_topk_plain.py]=350
-    FILE_TIMES[op_tests/test_concat_cache_mla.py]=219
-    FILE_TIMES[op_tests/test_gemm_a8w8_blockscale.py]=225
-    FILE_TIMES[op_tests/test_mla_persistent.py]=215
-    FILE_TIMES[op_tests/test_moe_sorting_mxfp4.py]=201
-    FILE_TIMES[op_tests/test_topk_per_row.py]=116
-    FILE_TIMES[op_tests/test_moe_sorting.py]=135
-    FILE_TIMES[op_tests/test_pa_mtp.py]=89
-    FILE_TIMES[op_tests/test_gemm_a8w8.py]=72
-    FILE_TIMES[op_tests/test_jit_dir_with_enum.py]=57
-    FILE_TIMES[op_tests/test_gemm_a4w4.py]=50
-    FILE_TIMES[op_tests/test_quant.py]=47
-    FILE_TIMES[op_tests/test_pa_ps.py]=41
-    FILE_TIMES[op_tests/test_batched_gemm_a8w8.py]=31
-    FILE_TIMES[op_tests/test_mla_prefill_ps.py]=31
-    FILE_TIMES[op_tests/test_activation.py]=33
-    FILE_TIMES[op_tests/test_mha_fp8.py]=28
-    FILE_TIMES[op_tests/test_mha_varlen_fp8.py]=28
-    FILE_TIMES[op_tests/test_batched_gemm_bf16.py]=27
-    FILE_TIMES[op_tests/test_moe_dp_share_expert.py]=24
-    FILE_TIMES[op_tests/test_kvcache_blockscale.py]=24
-    FILE_TIMES[op_tests/test_rmsnorm2d.py]=22
-    FILE_TIMES[op_tests/test_pa_ragged.py]=20
-    FILE_TIMES[op_tests/test_moe_2stage.py]=18
-    FILE_TIMES[op_tests/test_sample.py]=17
-    FILE_TIMES[op_tests/test_moe_blockscale.py]=17
-    FILE_TIMES[op_tests/test_pa_ragged_experimental.py]=16
-    FILE_TIMES[op_tests/test_pa_v1.py]=16
-    FILE_TIMES[op_tests/test_sampling.py]=16
-    FILE_TIMES[op_tests/test_moeTopkSoftmax.py]=13
-    FILE_TIMES[op_tests/test_layernorm2dFusedAddQuant.py]=11
-    FILE_TIMES[op_tests/test_moe_tkw1.py]=10
-    FILE_TIMES[op_tests/test_gemm_a16w16.py]=8
-    FILE_TIMES[op_tests/test_aiter_sigmoid.py]=7
-    FILE_TIMES[op_tests/test_smoothquant.py]=6
-    FILE_TIMES[op_tests/test_aiter_addInp.py]=6
-    FILE_TIMES[op_tests/test_aiter_add.py]=5
-    FILE_TIMES[op_tests/test_rmsnorm2dFusedAddQuant.py]=5
-    FILE_TIMES[op_tests/test_moe_ep.py]=4
-    FILE_TIMES[op_tests/test_groupnorm.py]=4
-    FILE_TIMES[op_tests/test_indexer_k_quant_and_cache.py]=4
-    FILE_TIMES[op_tests/test_topk_row_prefill.py]=3
-    FILE_TIMES[op_tests/test_layernorm2d.py]=3
-    FILE_TIMES[op_tests/test_moe_topk_sigmoid.py]=3
-    FILE_TIMES[op_tests/test_moe.py]=2
-    FILE_TIMES[op_tests/test_deepgemm.py]=2
-elif [[ "$TEST_TYPE" == "triton" ]]; then
+else
     echo "Triton test files:"
-    FILE_TIMES[op_tests/triton_tests/rope/test_rope.py]=1422
-    FILE_TIMES[op_tests/triton_tests/attention/test_mha.py]=1347
-    FILE_TIMES[op_tests/triton_tests/attention/test_pa_decode.py]=637
-    FILE_TIMES[op_tests/triton_tests/test_causal_conv1d.py]=593
-    FILE_TIMES[op_tests/triton_tests/gemm/batched/test_batched_gemm_a8w8_a_per_token_group_prequant_w_per_batched_tensor_quant.py]=397
-    FILE_TIMES[op_tests/triton_tests/test_gmm.py]=346
-    FILE_TIMES[op_tests/triton_tests/gemm/basic/test_gemm_a8w8.py]=335
-    FILE_TIMES[op_tests/triton_tests/attention/test_chunked_pa_prefill.py]=318
-    FILE_TIMES[op_tests/triton_tests/attention/test_pa_prefill.py]=296
-    FILE_TIMES[op_tests/triton_tests/test_gated_delta_rule.py]=294
-    FILE_TIMES[op_tests/triton_tests/gemm/basic/test_gemm_a16w16.py]=262
-    FILE_TIMES[op_tests/triton_tests/attention/test_flash_attn_kvcache.py]=256
-    FILE_TIMES[op_tests/triton_tests/moe/test_moe_gemm_a8w8_blockscale.py]=256
-    FILE_TIMES[op_tests/triton_tests/test_pa_decode_gluon.py]=251
-    FILE_TIMES[op_tests/triton_tests/gemm/feed_forward/test_ff_a16w16.py]=181
-    FILE_TIMES[op_tests/triton_tests/gemm/basic/test_gemm_a16w16_gated.py]=180
-    FILE_TIMES[op_tests/triton_tests/rope/test_fused_qkv_split_qk_rope.py]=143
-    FILE_TIMES[op_tests/triton_tests/moe/test_moe.py]=138
-    FILE_TIMES[op_tests/triton_tests/attention/test_unified_attention.py]=126
-    FILE_TIMES[op_tests/triton_tests/gemm/feed_forward/test_ff_a16w16_fused.py]=96
-    FILE_TIMES[op_tests/triton_tests/gemm/fused/test_fused_gemm_a8w8_blockscale_a16w16.py]=70
-    FILE_TIMES[op_tests/triton_tests/normalization/test_layernorm.py]=70
-    FILE_TIMES[op_tests/triton_tests/normalization/test_rmsnorm.py]=67
-    FILE_TIMES[op_tests/triton_tests/gemm/basic/test_gemm_a16w8_blockscale.py]=64
-    FILE_TIMES[op_tests/triton_tests/fusions/test_fused_kv_cache.py]=56
-    FILE_TIMES[op_tests/triton_tests/moe/test_moe_gemm_int8_smoothquant.py]=51
-    FILE_TIMES[op_tests/triton_tests/attention/test_la.py]=49
-    FILE_TIMES[op_tests/triton_tests/quant/test_fused_fp8_quant.py]=40
-    FILE_TIMES[op_tests/triton_tests/gemm/basic/test_gemm_a8w8_per_token_scale.py]=36
-    FILE_TIMES[op_tests/triton_tests/attention/test_la_paged.py]=32
-    FILE_TIMES[op_tests/triton_tests/attention/test_unified_attention_sparse_mla.py]=32
-    FILE_TIMES[op_tests/triton_tests/gemm/fused/test_fused_gemm_a8w8_blockscale_mul_add.py]=31
-    FILE_TIMES[op_tests/triton_tests/attention/test_mla_decode_rope.py]=25
-    FILE_TIMES[op_tests/triton_tests/fusions/test_fused_bmm_rope_kv_cache.py]=25
-    FILE_TIMES[op_tests/triton_tests/attention/test_fav3_sage.py]=24
-    FILE_TIMES[op_tests/triton_tests/gemm/basic/test_gemm_a8w8_blockscale.py]=20
-    FILE_TIMES[op_tests/triton_tests/gemm/batched/test_batched_gemm_a8w8.py]=18
-    FILE_TIMES[op_tests/triton_tests/gemm/batched/test_batched_gemm_bf16.py]=15
 fi
+
+if [[ ! -f "$TIMES_FILE" ]]; then
+    echo "Split test times file not found: $TIMES_FILE" >&2
+    exit 1
+fi
+
+while IFS=$'	' read -r file_path seconds || [[ -n "$file_path" ]]; do
+    [[ -z "$file_path" || "$file_path" == \#* ]] && continue
+    if [[ ! "$seconds" =~ ^[1-9][0-9]*$ ]]; then
+        echo "Invalid split test time in $TIMES_FILE: ${file_path}<TAB>${seconds}" >&2
+        exit 1
+    fi
+    FILE_TIMES["$file_path"]="$seconds"
+done < "$TIMES_FILE"
 
 get_time() {
     local abs="$1"
+    local seconds
     # FILE_TIMES keys use full path (e.g. op_tests/test_mla.py), so look up with abs
     if [[ -n "${FILE_TIMES[$abs]+x}" ]]; then
-        echo "${FILE_TIMES[$abs]}"
+        seconds="${FILE_TIMES[$abs]}"
     else
-        echo 15
+        seconds="${DEFAULT_TEST_TIME}"
+    fi
+
+    if [[ -n "${MEMORY_WEIGHT_FLOOR[$abs]+x}" && "$seconds" -lt "${MEMORY_WEIGHT_FLOOR[$abs]}" ]]; then
+        echo "${MEMORY_WEIGHT_FLOOR[$abs]}"
+    else
+        echo "$seconds"
     fi
 }
+
+# Some tests have short wall time but high peak memory usage. Give them a
+# scheduling weight floor so the greedy splitter avoids packing them together.
+declare -A MEMORY_WEIGHT_FLOOR
+if [[ "$TEST_TYPE" == "aiter" ]]; then
+    MEMORY_WEIGHT_FLOOR[op_tests/test_flydsl_causal_conv1d_update.py]=300
+    MEMORY_WEIGHT_FLOOR[op_tests/test_flydsl_gdr_mtp.py]=300
+    MEMORY_WEIGHT_FLOOR[op_tests/test_flydsl_qk_norm_rope_quant.py]=300
+    MEMORY_WEIGHT_FLOOR[op_tests/test_kvcache.py]=300
+    MEMORY_WEIGHT_FLOOR[op_tests/test_mla_prefill_ps.py]=300
+fi
 
 # ------------------------------
 # LPT greedy allocation: sort first then distribute

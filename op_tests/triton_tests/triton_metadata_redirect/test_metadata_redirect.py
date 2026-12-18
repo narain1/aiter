@@ -1,17 +1,26 @@
 import os
-from pathlib import Path
-import torch
 import tempfile
+from pathlib import Path
 
+import pytest
+import torch
 import triton
 import triton.language as tl
 from triton.backends.compiler import GPUTarget
-from triton.tools.compile import compile_kernel, CompileArgs
+from triton.tools.compile import CompileArgs, compile_kernel
 
+from aiter import logger
+from aiter.ops.triton.utils._triton.arch_info import get_arch
 from aiter.utility.triton.triton_metadata_redirect import (
     AOTMetadataContext,
     with_custom_metadata_path,
 )
+
+TARGET_ARCH: str = "gfx942"
+SKIP_TEST: bool = get_arch() != TARGET_ARCH
+SKIP_REASON: str = f"{os.path.basename(__file__)} only runs on {TARGET_ARCH}."
+
+pytestmark = pytest.mark.skipif(SKIP_TEST, reason=SKIP_REASON)
 
 triton_path = triton.__path__[0]
 kernel_path = os.path.join(Path(__file__).parent, "kernel.py")
@@ -5770,7 +5779,7 @@ aot_kernel0_hsaco = [
 
 def test_f32_kernel():
     with tempfile.TemporaryDirectory() as temp_dir:
-        print("temp_dir:", temp_dir)
+        logger.info("temp_dir: %s", temp_dir)
 
         # write hsaco
         hsaco_file = os.path.join(temp_dir, "empty_kernel.hsaco")
@@ -5785,7 +5794,7 @@ def test_f32_kernel():
         compile_args = CompileArgs(
             path=kernel_path,
             kernel_name="empty_kernel",
-            signature=f"*fp32:16,1",
+            signature="*fp32:16,1",
             grid="1,1,1",
             num_warps=4,
             num_stages=2,
@@ -5793,12 +5802,12 @@ def test_f32_kernel():
         )
 
         with AOTMetadataContext("empty_kernel", temp_dir):
-            triton_kernel0, output_files0 = compile_kernel(compile_args)
+            _triton_kernel0, _output_files0 = compile_kernel(compile_args)
 
 
 def test_jit():
     with tempfile.TemporaryDirectory() as temp_dir:
-        print("temp_dir:", temp_dir)
+        logger.info("temp_dir: %s", temp_dir)
 
         # write hsaco
         hsaco_file = os.path.join(temp_dir, "empty_kernel.hsaco")
@@ -5824,7 +5833,7 @@ def test_jit():
 
 def test_separate_compile_and_run():
     with tempfile.TemporaryDirectory() as temp_dir:
-        print("temp_dir:", temp_dir)
+        logger.info("temp_dir: %s", temp_dir)
 
         # write hsaco
         hsaco_file = os.path.join(temp_dir, "empty_kernel.hsaco")
@@ -5867,6 +5876,9 @@ def test_separate_compile_and_run():
 
 
 if __name__ == "__main__":
-    test_f32_kernel()
-    test_jit()
-    test_separate_compile_and_run()
+    if SKIP_TEST:
+        logger.info(SKIP_REASON)
+    else:
+        test_f32_kernel()
+        test_jit()
+        test_separate_compile_and_run()

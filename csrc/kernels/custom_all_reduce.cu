@@ -14,27 +14,26 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-#include <ATen/hip/impl/HIPGuardImplMasqueradingAsCUDA.h>
-#include <ATen/hip/impl/HIPStreamMasqueradingAsCUDA.h>
-#include <torch/all.h>
-#include <torch/csrc/distributed/c10d/ParamCommsUtils.hpp>
-
+#include <optional>
 #include "custom_all_reduce.cuh"
+#include "aiter_stream.h"
+#include "aiter_tensor.h"
+#include <cstring>
 
-using fp8_type = ck_tile::fp8_t;
+using fp8_type = opus::fp8_t;
 
-// fake pointer type, must match fptr_t type in ops.h
+// fake pointer type, must match fptr_t type in custom_all_reduce.h
 using fptr_t = int64_t;
 static_assert(sizeof(void*) == sizeof(fptr_t));
 
-// Sequence counter for profiling collective operations
-static std::atomic<int64_t> aiter_collective_seq_{0};
-
 namespace aiter {
 
-fptr_t init_custom_ar(torch::Tensor& meta,
-                      torch::Tensor& rank_data,
-                      const std::vector<torch::Tensor>& handles,
+// ---- init / dispose / meta_size ----
+
+fptr_t init_custom_ar(int64_t meta_ptr,
+                      int64_t rank_data_ptr,
+                      int64_t rank_data_sz,
+                      const std::vector<int64_t>& ipc_handle_ptrs,
                       const std::vector<int64_t>& offsets,
                       int64_t rank,
                       bool fully_connected)
@@ -44,7 +43,7 @@ fptr_t init_custom_ar(torch::Tensor& meta,
         throw std::invalid_argument("world size > 8 is not supported");
     if(world_size % 2 != 0)
         throw std::invalid_argument("Odd num gpus is not supported for now");
-    if(world_size != handles.size())
+    if(world_size != (int)ipc_handle_ptrs.size())
         throw std::invalid_argument("handles length should equal to offsets length");
     if(rank < 0 || rank >= world_size)
         throw std::invalid_argument("invalid rank passed in");
@@ -52,135 +51,224 @@ fptr_t init_custom_ar(torch::Tensor& meta,
     hipIpcMemHandle_t ipc_handles[8];
     for(int i = 0; i < world_size; i++)
     {
-        hipIpcMemHandle_t* ipc_handle_ptr = (hipIpcMemHandle_t*)handles[i].data_ptr();
-        std::memcpy(&ipc_handles[i], ipc_handle_ptr, sizeof(hipIpcMemHandle_t));
+        std::memcpy(&ipc_handles[i], (void*)ipc_handle_ptrs[i], sizeof(hipIpcMemHandle_t));
     }
-    return (fptr_t) new aiter::CustomAllreduce(reinterpret_cast<aiter::Signal*>(meta.data_ptr()),
-                                               rank_data.data_ptr(),
-                                               rank_data.numel(),
+    return (fptr_t) new aiter::CustomAllreduce(reinterpret_cast<aiter::Signal*>(meta_ptr),
+                                               (void*)rank_data_ptr,
+                                               rank_data_sz,
                                                ipc_handles,
                                                offsets,
                                                rank,
                                                fully_connected);
 }
 
-/**
- * Make sure tensor t's data lies completely within ((char)t.data_ptr()) +
- * t.numel() * t.element_size(). This is slightly weaker than t.is_contiguous()
- * because it allows transpose of contiguous slice (i.e. slicing the first
- * dimension). Currently, we require this because stride information is not
- * passed into the kernels and we treat input tensors as flat.
- *
- * Examples
- * A = torch.zeros(3, 3, 3)
- * 1. A: OK
- * 2. A[1:]: OK
- * 3. A.permute(2, 0, 1): OK
- * 4. A[1:].permute(2, 0, 1): OK
- * 5. A[None].expand(2, -1, -1, -1): Not OK
- * 6. A[:, 1:, 1:]: Not OK
- */
-bool _is_weak_contiguous(torch::Tensor& t)
-{
-    return t.is_contiguous() || (t.storage().nbytes() - t.storage_offset() * t.element_size() ==
-                                 t.numel() * t.element_size());
-}
-
-inline std::string _tensor_meta_str(const char* label, const torch::Tensor& t) \
-{                                                                              \
-  std::ostringstream os;                                                       \
-  os << label << ":[";                                                         \
-  for (int i = 0; i < t.dim(); ++i) { if (i) os << ","; os << t.size(i); }    \
-  os << "] stride:[";                                                          \
-  for (int i = 0; i < t.dim(); ++i) { if (i) os << ","; os << t.stride(i); }  \
-  os << "]";                                                                   \
-  return os.str();                                                             \
-}
-
-#define INSTRUMENTATION(kernel_name, inp, out, rank_id, world_size)         \
-  std::string _inst_name = std::string(kernel_name)                          \
-    + " " + _tensor_meta_str("inp", inp)                                     \
-    + " " + _tensor_meta_str("out", out);                                    \
-  std::vector<torch::Tensor> input_tensors = {inp};                         \
-  std::vector<torch::Tensor> output_tensors = {out};                        \
-  std::vector<int64_t> inp_split_sizes;                                     \
-  std::vector<int64_t> out_split_sizes;                                     \
-  if (inp.numel() != out.numel())                                           \
-  {                                                                         \
-    if (inp.numel() > out.numel())                                          \
-    {                                                                       \
-      for (int i = 0; i < rank_id; ++i)                                     \
-      {                                                                     \
-        out_split_sizes.push_back(out.numel());                             \
-      }                                                                     \
-    }                                                                       \
-    else                                                                    \
-    {                                                                       \
-      for (int i = 0; i < rank_id; ++i)                                     \
-      {                                                                     \
-        inp_split_sizes.push_back(inp.numel());                             \
-      }                                                                     \
-    }                                                                       \
-  }                                                                         \
-  RECORD_PARAM_COMMS_DATA(                                                  \
-    std::make_tuple(static_cast<int64_t>(aiter_collective_seq_++), false),  \
-    std::make_tuple("aiter_custom", "communication_kernel"),                \
-    input_tensors,                                                          \
-    output_tensors,                                                         \
-    rank_id,                                                                \
-    _inst_name.c_str(),                                                     \
-    inp.numel(),                                                            \
-    out.numel(),                                                            \
-    inp.scalar_type(),                                                      \
-    inp_split_sizes,                                                        \
-    out_split_sizes,                                                        \
-    0,                                                                      \
-    1,                                                                      \
-    world_size                                                              \
-  )
-
-void _all_reduce(
-    fptr_t _fa, torch::Tensor& inp, torch::Tensor& out, hipStream_t stream, bool use_new,
-    bool open_fp8_quant, bool is_broadcast_reg_outptr)
+void dispose(fptr_t _fa)
 {
     auto fa = reinterpret_cast<aiter::CustomAllreduce*>(_fa);
-    TORCH_CHECK(_is_weak_contiguous(out));
-    switch(out.scalar_type())
+    delete fa;
+}
+
+int64_t meta_size() { return sizeof(aiter::Signal) + aiter::kLLScratchBytes; }
+
+// ---- Lamport path of all_reduce ----
+
+int64_t lamportBufferSize(int64_t world_size)
+{
+    return aiter::lamportBufferBytes((int)world_size);
+}
+
+void initLamport(fptr_t _fa,
+                 int64_t self_ptr,
+                 const std::vector<int64_t>& ipc_handle_ptrs,
+                 const std::vector<int64_t>& offsets)
+{
+    auto fa        = reinterpret_cast<aiter::CustomAllreduce*>(_fa);
+    int world_size = ipc_handle_ptrs.size();
+    if(world_size != fa->world_size_ || (int)offsets.size() != fa->world_size_)
+        throw std::invalid_argument("initLamport: need one IPC handle and one offset per rank");
+    std::vector<hipIpcMemHandle_t> ipc_handles(world_size);
+    for(int i = 0; i < world_size; i++)
     {
-    case at::ScalarType::Float: {
+        std::memcpy(&ipc_handles[i], (void*)ipc_handle_ptrs[i], sizeof(hipIpcMemHandle_t));
+    }
+    fa->initLamport((void*)self_ptr, ipc_handles.data(), offsets.data());
+}
+
+// What all_reduce runs for a 2-byte message of numel elements (0 none, 1
+// one-shot, 2 two-shot), for tests and tuning.
+int64_t lamportKernel(fptr_t _fa, int64_t numel)
+{
+    return (int64_t)reinterpret_cast<aiter::CustomAllreduce*>(_fa)->lamportKernel(numel);
+}
+
+// Runs one lamport kernel (1 one-shot, 2 two-shot) on inp whatever the
+// dispatch would pick, for tests and tuning. inp needs no IPC registration.
+void lamportAllReduce(fptr_t _fa, const aiter_tensor_t& inp, const aiter_tensor_t& out, int64_t kernel)
+{
+    HipDeviceGuard device_guard(inp.device_id);
+    hipStream_t stream        = aiter::getCurrentHIPStream();
+    auto fa                   = reinterpret_cast<aiter::CustomAllreduce*>(_fa);
+    const auto lamport_kernel = static_cast<aiter::LamportKernel>(kernel);
+    if(lamport_kernel != aiter::LamportKernel::one_shot &&
+       lamport_kernel != aiter::LamportKernel::two_shot)
+        throw std::runtime_error("lamportAllReduce: kernel must be 1 (one-shot) or 2 (two-shot)");
+    if(out.numel() != inp.numel() || out.dtype() != inp.dtype() || out.device_id != inp.device_id)
+        throw std::runtime_error("lamportAllReduce: out must match the input's size, dtype and device");
+    if(!inp.is_contiguous() || !out.is_contiguous())
+        throw std::runtime_error("lamportAllReduce: tensors must be contiguous");
+    switch(inp.dtype())
+    {
+    case AITER_DTYPE_fp16:
+        fa->runLamport<opus::fp16_t>(stream,
+                                     reinterpret_cast<const opus::fp16_t*>(inp.data_ptr()),
+                                     reinterpret_cast<opus::fp16_t*>(out.data_ptr()),
+                                     inp.numel(),
+                                     lamport_kernel);
+        break;
+    case AITER_DTYPE_bf16:
+        fa->runLamport<opus::bf16_t>(stream,
+                                     reinterpret_cast<const opus::bf16_t*>(inp.data_ptr()),
+                                     reinterpret_cast<opus::bf16_t*>(out.data_ptr()),
+                                     inp.numel(),
+                                     lamport_kernel);
+        break;
+    default: throw std::runtime_error("lamportAllReduce only supports float16 and bfloat16");
+    }
+}
+
+// out = all-reduce(inp + other) with the add fused into the lamport kernel
+// (gfx9, tensor_model_parallel_all_reduce_add): kernel 0 takes the kernel the
+// all-reduce dispatch would (lamportKernel) and throws when that is none, 1
+// one-shot, 2 two-shot. Bit for bit all_reduce(inp + other). Neither operand
+// needs IPC registration; both must be 16B aligned.
+void lamportAllReduceAdd(fptr_t _fa,
+                         const aiter_tensor_t& inp,
+                         const aiter_tensor_t& other,
+                         const aiter_tensor_t& out,
+                         int64_t kernel)
+{
+    HipDeviceGuard device_guard(inp.device_id);
+    hipStream_t stream = aiter::getCurrentHIPStream();
+    auto fa            = reinterpret_cast<aiter::CustomAllreduce*>(_fa);
+    for(const aiter_tensor_t* t : {&other, &out})
+        if(t->numel() != inp.numel() || t->dtype() != inp.dtype() || t->device_id != inp.device_id)
+            throw std::runtime_error(
+                "lamportAllReduceAdd: other and out must match the input's size, dtype and device");
+    if(!inp.is_contiguous() || !other.is_contiguous() || !out.is_contiguous())
+        throw std::runtime_error("lamportAllReduceAdd: tensors must be contiguous");
+    for(const aiter_tensor_t* t : {&inp, &other})
+        if(reinterpret_cast<uintptr_t>(t->data_ptr()) % 16 != 0)
+            throw std::runtime_error("lamportAllReduceAdd: inp and other must be 16B aligned");
+    auto lamport_kernel = static_cast<aiter::LamportKernel>(kernel);
+    if(kernel == 0)
+    {
+        lamport_kernel = fa->lamportKernel(inp.numel());
+        if(lamport_kernel == aiter::LamportKernel::none)
+            throw std::runtime_error("lamportAllReduceAdd: " + std::to_string(inp.numel() * 2) +
+                                     "B is outside the lamport all-reduce ranges");
+    }
+    else if(lamport_kernel != aiter::LamportKernel::one_shot &&
+            lamport_kernel != aiter::LamportKernel::two_shot)
+        throw std::runtime_error(
+            "lamportAllReduceAdd: kernel must be 0 (auto), 1 (one-shot) or 2 (two-shot)");
+#define RUN_LAMPORT_ADD(T)                                        \
+    fa->runLamport<T>(stream,                                     \
+                      reinterpret_cast<const T*>(inp.data_ptr()), \
+                      reinterpret_cast<T*>(out.data_ptr()),       \
+                      inp.numel(),                                \
+                      lamport_kernel,                             \
+                      reinterpret_cast<const T*>(other.data_ptr()))
+    switch(inp.dtype())
+    {
+    case AITER_DTYPE_fp16: RUN_LAMPORT_ADD(opus::fp16_t); break;
+    case AITER_DTYPE_bf16: RUN_LAMPORT_ADD(opus::bf16_t); break;
+    default: throw std::runtime_error("lamportAllReduceAdd only supports float16 and bfloat16");
+    }
+#undef RUN_LAMPORT_ADD
+}
+
+// ---- Internal dispatch helpers ----
+
+// Whether _all_reduce takes the fp8 quant kernel instead of allreduce<T>.
+static bool useFp8Quant(AiterDtype dtype, int64_t numel, bool open_fp8_quant)
+{
+    return dtype == AITER_DTYPE_fp16 && open_fp8_quant && numel >= 128 * 2048;
+}
+
+// Whether all_reduce can hand inp to _all_reduce without the copy into the
+// registered pool: allreduce<T> sends the message to a lamport kernel, which
+// reads only this rank's input, and inp is 16B aligned as the kernel loads
+// whole 16B packs. Built from the predicates _all_reduce and allreduce<T>
+// use themselves. Ranks may differ here (alignment) but not in the kernel
+// they run: an unaligned input is copied in and runs the same lamport kernel.
+static bool lamportSkipsCopyIn(fptr_t _fa, const void* inp, AiterDtype dtype, int64_t numel,
+                               bool use_new, bool open_fp8_quant)
+{
+    if(useFp8Quant(dtype, numel, open_fp8_quant))
+        return false;
+    if(dtype != AITER_DTYPE_fp16 && dtype != AITER_DTYPE_bf16)
+        return false;
+    if(reinterpret_cast<uintptr_t>(inp) % 16 != 0)
+        return false;
+    const auto fa = reinterpret_cast<aiter::CustomAllreduce*>(_fa);
+    return fa->lamportDispatch(numel, 2, use_new) != aiter::LamportKernel::none;
+}
+
+// addend / addend_stage are either both null or both set (see all_reduce_add).
+static void _all_reduce(fptr_t _fa, void* inp, void* out,
+                        int64_t numel, AiterDtype dtype,
+                        bool use_new, bool open_fp8_quant, bool is_broadcast_reg_outptr,
+                        const void* addend = nullptr, void* addend_stage = nullptr)
+{
+    hipStream_t stream = aiter::getCurrentHIPStream();
+    auto fa = reinterpret_cast<aiter::CustomAllreduce*>(_fa);
+    switch(dtype)
+    {
+    case AITER_DTYPE_fp32: {
         fa->allreduce<opus::fp32_t>(stream,
-                             reinterpret_cast<opus::fp32_t*>(inp.data_ptr()),
-                             reinterpret_cast<opus::fp32_t*>(out.data_ptr()),
-                             out.numel(), use_new, is_broadcast_reg_outptr);
+                             reinterpret_cast<opus::fp32_t*>(inp),
+                             reinterpret_cast<opus::fp32_t*>(out),
+                             numel, use_new, is_broadcast_reg_outptr,
+                             reinterpret_cast<const opus::fp32_t*>(addend),
+                             reinterpret_cast<opus::fp32_t*>(addend_stage));
         break;
     }
-    case at::ScalarType::Half: {
-        /*
-         * By default, hidden_dim is a multiple of 128
-         * Obvious effects can only be achieved when the data scale reaches a certain level
-         * */
-        if(open_fp8_quant && out.numel() >= 128 * 2048)
+    case AITER_DTYPE_fp16: {
+        if(useFp8Quant(dtype, numel, open_fp8_quant))
         {
+            if(addend != nullptr)
+            {
+                fa->add_inputs<opus::fp16_t>(stream,
+                                             reinterpret_cast<const opus::fp16_t*>(inp),
+                                             reinterpret_cast<const opus::fp16_t*>(addend),
+                                             reinterpret_cast<opus::fp16_t*>(addend_stage),
+                                             numel);
+                inp = addend_stage;
+            }
             fa->runFp8QuantKernel<opus::fp16_t>(stream,
-                                        reinterpret_cast<opus::fp16_t*>(inp.data_ptr()),
-                                        reinterpret_cast<opus::fp16_t*>(out.data_ptr()),
-                                        out.numel());
+                                        reinterpret_cast<opus::fp16_t*>(inp),
+                                        reinterpret_cast<opus::fp16_t*>(out),
+                                        numel);
         }
         else
         {
             fa->allreduce<opus::fp16_t>(stream,
-                                reinterpret_cast<opus::fp16_t*>(inp.data_ptr()),
-                                reinterpret_cast<opus::fp16_t*>(out.data_ptr()),
-                                out.numel(), use_new, is_broadcast_reg_outptr);
+                                reinterpret_cast<opus::fp16_t*>(inp),
+                                reinterpret_cast<opus::fp16_t*>(out),
+                                numel, use_new, is_broadcast_reg_outptr,
+                                reinterpret_cast<const opus::fp16_t*>(addend),
+                                reinterpret_cast<opus::fp16_t*>(addend_stage));
         }
         break;
     }
 #if (__CUDA_ARCH__ >= 800 || !defined(__CUDA_ARCH__))
-    case at::ScalarType::BFloat16: {
+    case AITER_DTYPE_bf16: {
         fa->allreduce<opus::bf16_t>(stream,
-                                      reinterpret_cast<opus::bf16_t*>(inp.data_ptr()),
-                                      reinterpret_cast<opus::bf16_t*>(out.data_ptr()),
-                                      out.numel(), use_new);
+                                      reinterpret_cast<opus::bf16_t*>(inp),
+                                      reinterpret_cast<opus::bf16_t*>(out),
+                                      numel, use_new, false,
+                                      reinterpret_cast<const opus::bf16_t*>(addend),
+                                      reinterpret_cast<opus::bf16_t*>(addend_stage));
         break;
     }
 #endif
@@ -189,123 +277,35 @@ void _all_reduce(
     }
 }
 
-void all_reduce(fptr_t _fa,
-                torch::Tensor& inp,
-                torch::Tensor& out,
-                bool use_new,
-                bool open_fp8_quant,
-                std::optional<torch::Tensor> reg_input_buffer,
-                std::optional<torch::Tensor> reg_output_buffer)
+static void _reduce_scatter(fptr_t _fa, void* inp, void* out,
+                            int m, int n, int k,
+                            aiter::ReduceScatterSplitDim split_dim,
+                            AiterDtype dtype)
 {
-    // for profiling log
+    hipStream_t stream = aiter::getCurrentHIPStream();
     auto fa = reinterpret_cast<aiter::CustomAllreduce*>(_fa);
-    INSTRUMENTATION("all_reduce", inp, out, fa->rank_, fa->world_size_);
-
-    const at::hip::OptionalHIPGuardMasqueradingAsCUDA device_guard(device_of(inp));
-    auto stream = c10::hip::getCurrentHIPStreamMasqueradingAsCUDA().stream();
-    TORCH_CHECK_EQ(inp.scalar_type(), out.scalar_type());
-    TORCH_CHECK_EQ(inp.numel(), out.numel());
-
-    torch::Tensor* typed_input_buffer = &inp;
-    torch::Tensor* typed_output_buffer = &out;
-
-    torch::Tensor typed_input_buffer_reg;
-    torch::Tensor typed_output_buffer_reg;
-
-    // In eager mode, broadcasting tmp_output_ptr will lead to unnecessary memcpy.
-    // So we check if the output buffer is registered and if so, we set is_broadcast_reg_outptr to false.
-    bool is_broadcast_reg_outptr = true;
-    if (reg_output_buffer.has_value())
+    switch(dtype)
     {
-        is_broadcast_reg_outptr = false;
-    }
-
-    if (!reg_input_buffer.has_value() && !reg_output_buffer.has_value())
-    {
-        // Graph mode: input and output are already registered, use directly
-        _all_reduce(_fa, inp, out, stream, use_new, open_fp8_quant, is_broadcast_reg_outptr);
-        return;
-    }
-
-    if(reg_input_buffer.has_value())
-    {
-        // Eager mode: use pre-registered buffers for both input and output
-        auto input_size = inp.numel() * inp.element_size();
-        TORCH_CHECK(input_size <= reg_input_buffer.value().numel() * reg_input_buffer.value().element_size(),
-                    "registered buffer is too small to contain the input");
-        
-        // Copy input to registered input buffer
-        HIP_CALL(hipMemcpyAsync(reg_input_buffer.value().data_ptr(),
-                                inp.data_ptr(),
-                                input_size,
-                                hipMemcpyDeviceToDevice,
-                                stream));
-        // Create typed views of the buffers with correct dtype and shape
-        typed_input_buffer_reg = torch::from_blob(
-            reg_input_buffer.value().data_ptr(),
-            {inp.numel()},
-            torch::TensorOptions().dtype(inp.dtype()).device(inp.device())
-        );
-        typed_input_buffer = &typed_input_buffer_reg;
-    }
-        
-    if(reg_output_buffer.has_value() && is_broadcast_reg_outptr)
-    {
-        // Use registered output buffer, kernel writes directly to it
-        auto output_size = out.numel() * out.element_size();
-        TORCH_CHECK(output_size <= reg_output_buffer.value().numel() * reg_output_buffer.value().element_size(),
-                    "registered output buffer is too small to contain the output");
-        
-        typed_output_buffer_reg = torch::from_blob(
-            reg_output_buffer.value().data_ptr(),
-            {out.numel()},
-            torch::TensorOptions().dtype(out.dtype()).device(out.device())
-        );
-        typed_output_buffer = &typed_output_buffer_reg;
-    }
-            
-    _all_reduce(_fa, *typed_input_buffer, *typed_output_buffer, stream, use_new,
-        open_fp8_quant, is_broadcast_reg_outptr);
-    
-    if(reg_output_buffer.has_value() && is_broadcast_reg_outptr)
-    {
-        // Copy result from registered output buffer to actual output
-        auto output_size = out.numel() * out.element_size();
-        HIP_CALL(hipMemcpyAsync(out.data_ptr(),
-                                reg_output_buffer.value().data_ptr(),
-                                output_size,
-                                hipMemcpyDeviceToDevice,
-                                stream));
-    }
-        
-}
-
-void _reduce_scatter(fptr_t _fa, torch::Tensor& inp, torch::Tensor& out, int size, hipStream_t stream)
-{
-    auto fa = reinterpret_cast<aiter::CustomAllreduce*>(_fa);
-    TORCH_CHECK(_is_weak_contiguous(out));
-    switch(out.scalar_type())
-    {
-    case at::ScalarType::Float: {
+    case AITER_DTYPE_fp32: {
         fa->dispatchReduceScatter<opus::fp32_t>(stream,
-                                     reinterpret_cast<opus::fp32_t*>(inp.data_ptr()),
-                                     reinterpret_cast<opus::fp32_t*>(out.data_ptr()),
-                                     size);
+                                     reinterpret_cast<opus::fp32_t*>(inp),
+                                     reinterpret_cast<opus::fp32_t*>(out),
+                                     m, n, k, split_dim);
         break;
     }
-    case at::ScalarType::Half: {
+    case AITER_DTYPE_fp16: {
         fa->dispatchReduceScatter<opus::fp16_t>(stream,
-                                    reinterpret_cast<opus::fp16_t*>(inp.data_ptr()),
-                                    reinterpret_cast<opus::fp16_t*>(out.data_ptr()),
-                                    size);
+                                    reinterpret_cast<opus::fp16_t*>(inp),
+                                    reinterpret_cast<opus::fp16_t*>(out),
+                                    m, n, k, split_dim);
         break;
     }
 #if (__CUDA_ARCH__ >= 800 || !defined(__CUDA_ARCH__))
-    case at::ScalarType::BFloat16: {
+    case AITER_DTYPE_bf16: {
         fa->dispatchReduceScatter<opus::bf16_t>(stream,
-                                              reinterpret_cast<opus::bf16_t*>(inp.data_ptr()),
-                                              reinterpret_cast<opus::bf16_t*>(out.data_ptr()),
-                                              size);
+                                              reinterpret_cast<opus::bf16_t*>(inp),
+                                              reinterpret_cast<opus::bf16_t*>(out),
+                                              m, n, k, split_dim);
         break;
     }
 #endif
@@ -314,60 +314,33 @@ void _reduce_scatter(fptr_t _fa, torch::Tensor& inp, torch::Tensor& out, int siz
     }
 }
 
-void reduce_scatter(fptr_t _fa,
-                torch::Tensor& inp,
-                torch::Tensor& out,
-                std::optional<torch::Tensor> reg_buffer)
+static void _all_gather(fptr_t _fa, void* inp, void* out,
+                        int64_t size, AiterDtype dtype,
+                        int64_t last_dim_size, int64_t gather_dim)
 {
+    hipStream_t stream = aiter::getCurrentHIPStream();
     auto fa = reinterpret_cast<aiter::CustomAllreduce*>(_fa);
-    INSTRUMENTATION("reduce_scatter", inp, out, fa->rank_, fa->world_size_);
-    const at::hip::OptionalHIPGuardMasqueradingAsCUDA device_guard(device_of(inp));
-    auto stream = c10::hip::getCurrentHIPStreamMasqueradingAsCUDA().stream();
-    TORCH_CHECK_EQ(inp.scalar_type(), out.scalar_type());
-
-    if(reg_buffer.has_value())
+    switch(dtype)
     {
-        auto input_size = inp.numel() * inp.element_size();
-        TORCH_CHECK(input_size <= reg_buffer.value().numel() * reg_buffer.value().element_size(),
-                    "registered buffer is too small to contain the input");
-        HIP_CALL(hipMemcpyAsync(reg_buffer.value().data_ptr(),
-                                inp.data_ptr(),
-                                input_size,
-                                hipMemcpyDeviceToDevice,
-                                stream));
-        _reduce_scatter(_fa, reg_buffer.value(), out, inp.numel(), stream);
-    }
-    else
-    {
-        _reduce_scatter(_fa, inp, out, inp.numel(), stream);
-    }
-}
-
-void _all_gather(fptr_t _fa, torch::Tensor& inp, torch::Tensor& out, int size, int last_dim_size, int gather_dim, hipStream_t stream)
-{
-    auto fa = reinterpret_cast<aiter::CustomAllreduce*>(_fa);
-    TORCH_CHECK(_is_weak_contiguous(out));
-    switch(out.scalar_type())
-    {
-    case at::ScalarType::Float: {
+    case AITER_DTYPE_fp32: {
         fa->dispatchAllGather<opus::fp32_t>(stream,
-                                     reinterpret_cast<opus::fp32_t*>(inp.data_ptr()),
-                                     reinterpret_cast<opus::fp32_t*>(out.data_ptr()),
+                                     reinterpret_cast<opus::fp32_t*>(inp),
+                                     reinterpret_cast<opus::fp32_t*>(out),
                                      size, last_dim_size, gather_dim);
         break;
     }
-    case at::ScalarType::Half: {
+    case AITER_DTYPE_fp16: {
         fa->dispatchAllGather<opus::fp16_t>(stream,
-                                    reinterpret_cast<opus::fp16_t*>(inp.data_ptr()),
-                                    reinterpret_cast<opus::fp16_t*>(out.data_ptr()),
+                                    reinterpret_cast<opus::fp16_t*>(inp),
+                                    reinterpret_cast<opus::fp16_t*>(out),
                                     size, last_dim_size, gather_dim);
         break;
     }
 #if (__CUDA_ARCH__ >= 800 || !defined(__CUDA_ARCH__))
-    case at::ScalarType::BFloat16: {
+    case AITER_DTYPE_bf16: {
         fa->dispatchAllGather<opus::bf16_t>(stream,
-                                    reinterpret_cast<opus::bf16_t*>(inp.data_ptr()),
-                                    reinterpret_cast<opus::bf16_t*>(out.data_ptr()),
+                                    reinterpret_cast<opus::bf16_t*>(inp),
+                                    reinterpret_cast<opus::bf16_t*>(out),
                                     size, last_dim_size, gather_dim);
         break;
     }
@@ -377,92 +350,83 @@ void _all_gather(fptr_t _fa, torch::Tensor& inp, torch::Tensor& out, int size, i
     }
 }
 
-void all_gather_reg(fptr_t _fa, torch::Tensor& inp, torch::Tensor& out, int last_dim_size, int dim)
+static void _fused_allreduce_rmsnorm(fptr_t _fa,
+                                     void* inp,
+                                     void* residual_inp,
+                                     void* residual_out,
+                                     void* out,
+                                     void* scale_out,
+                                     void* w,
+                                     AiterDtype dtype,
+                                     float eps,
+                                     int m,
+                                     int input_n,
+                                     int n,
+                                     int out_n,
+                                     bool use_1stage,
+                                     bool gemma_norm,
+                                     void* bf16_out     = nullptr,
+                                     int num_norm_rows  = -1,
+                                     bool skip_residual = false)
 {
+    hipStream_t stream = aiter::getCurrentHIPStream();
     auto fa = reinterpret_cast<aiter::CustomAllreduce*>(_fa);
-    INSTRUMENTATION("all_gather", inp, out, fa->rank_, fa->world_size_);
-    const at::hip::OptionalHIPGuardMasqueradingAsCUDA device_guard(device_of(inp));
-    auto stream = c10::hip::getCurrentHIPStreamMasqueradingAsCUDA().stream();
-    TORCH_CHECK_EQ(inp.scalar_type(), out.scalar_type());
-    _all_gather(_fa, inp, out, inp.numel(), last_dim_size, dim, stream);
-}
+    bool use_fp8_per_token_quant = (scale_out != nullptr);
 
-void all_gather_unreg(fptr_t _fa, torch::Tensor& inp, torch::Tensor& reg_buffer, torch::Tensor& out, int last_dim_size, int dim)
-{
-    auto fa = reinterpret_cast<aiter::CustomAllreduce*>(_fa);
-    INSTRUMENTATION("all_gather", inp, out, fa->rank_, fa->world_size_);
-    const at::hip::OptionalHIPGuardMasqueradingAsCUDA device_guard(device_of(inp));
-    auto stream = c10::hip::getCurrentHIPStreamMasqueradingAsCUDA().stream();
-
-    auto input_size = inp.numel() * inp.element_size();
-    TORCH_CHECK_EQ(inp.scalar_type(), out.scalar_type());
-    TORCH_CHECK(input_size <= reg_buffer.numel() * reg_buffer.element_size(),
-                "registered buffer is too small to contain the input");
-    HIP_CALL(hipMemcpyAsync(
-        reg_buffer.data_ptr(), inp.data_ptr(), input_size, hipMemcpyDeviceToDevice, stream));
-    _all_gather(_fa, reg_buffer, out, inp.numel(), last_dim_size, dim, stream);
-}
-
-void _fused_allreduce_rmsnorm(fptr_t _fa,
-                              torch::Tensor& inp,
-                              torch::Tensor& residual_inp,
-                              torch::Tensor& residual_out,
-                              torch::Tensor& out,
-                              torch::Tensor& scale_out,
-                              torch::Tensor& w,
-                              int eps,
-                              int m,
-                              int n,
-                              bool use_1stage,
-                              hipStream_t stream)
-{
-    auto fa = reinterpret_cast<aiter::CustomAllreduce*>(_fa);
-    TORCH_CHECK(_is_weak_contiguous(out));
-    bool use_fp8_per_token_quant = scale_out.defined();
-
-#define DISPATCH_AR_FUSION(DTYPE)                                \
-    if(!use_fp8_per_token_quant)                                 \
-    {                                                            \
-        fa->dispatchFusedAllReduceRMSNorm<DTYPE>(                \
-            stream,                                              \
-            reinterpret_cast<DTYPE*>(inp.data_ptr()),            \
-            reinterpret_cast<DTYPE*>(residual_inp.data_ptr()),   \
-            reinterpret_cast<DTYPE*>(residual_out.data_ptr()),   \
-            reinterpret_cast<DTYPE*>(out.data_ptr()),            \
-            reinterpret_cast<DTYPE*>(w.data_ptr()),              \
-            eps,                                                 \
-            m,                                                   \
-            n,                                                   \
-            use_1stage);                                         \
-    }                                                            \
-    else                                                         \
-    {                                                            \
-        fa->dispatchFusedAllReduceRMSNormQuant<DTYPE, fp8_type>( \
-            stream,                                              \
-            reinterpret_cast<DTYPE*>(inp.data_ptr()),            \
-            reinterpret_cast<DTYPE*>(residual_inp.data_ptr()),   \
-            reinterpret_cast<DTYPE*>(residual_out.data_ptr()),   \
-            reinterpret_cast<fp8_type*>(out.data_ptr()),         \
-            reinterpret_cast<float*>(scale_out.data_ptr()),      \
-            reinterpret_cast<DTYPE*>(w.data_ptr()),              \
-            eps,                                                 \
-            m,                                                   \
-            n,                                                   \
-            use_1stage);                                         \
+#define DISPATCH_AR_FUSION(DTYPE)                                                        \
+    if(!use_fp8_per_token_quant)                                                         \
+    {                                                                                    \
+        fa->dispatchFusedAllReduceRMSNorm<DTYPE>(stream,                                 \
+                                                 reinterpret_cast<DTYPE*>(inp),          \
+                                                 reinterpret_cast<DTYPE*>(residual_inp), \
+                                                 reinterpret_cast<DTYPE*>(residual_out), \
+                                                 reinterpret_cast<DTYPE*>(out),          \
+                                                 reinterpret_cast<DTYPE*>(w),            \
+                                                 eps,                                    \
+                                                 m,                                      \
+                                                 input_n,                                \
+                                                 n,                                      \
+                                                 out_n,                                  \
+                                                 use_1stage,                             \
+                                                 gemma_norm,                             \
+                                                 num_norm_rows,                          \
+                                                 skip_residual);                         \
+    }                                                                                    \
+    else                                                                                 \
+    {                                                                                    \
+        if(input_n != n)                                                                 \
+        {                                                                                \
+            throw std::runtime_error(                                                    \
+                "fused allreduce rmsnorm quant requires input width == weight width");   \
+        }                                                                                \
+        fa->dispatchFusedAllReduceRMSNormQuant<DTYPE, fp8_type>(                         \
+            stream,                                                                      \
+            reinterpret_cast<DTYPE*>(inp),                                               \
+            reinterpret_cast<DTYPE*>(residual_inp),                                      \
+            reinterpret_cast<DTYPE*>(residual_out),                                      \
+            reinterpret_cast<fp8_type*>(out),                                            \
+            reinterpret_cast<float*>(scale_out),                                         \
+            reinterpret_cast<DTYPE*>(w),                                                 \
+            eps,                                                                         \
+            m,                                                                           \
+            n,                                                                           \
+            use_1stage,                                                                  \
+            gemma_norm,                                                                  \
+            reinterpret_cast<DTYPE*>(bf16_out));                                         \
     }
 
-    switch(residual_inp.scalar_type())
+    switch(dtype)
     {
-    case at::ScalarType::Float: {
+    case AITER_DTYPE_fp32: {
         DISPATCH_AR_FUSION(opus::fp32_t)
         break;
     }
-    case at::ScalarType::Half: {
+    case AITER_DTYPE_fp16: {
         DISPATCH_AR_FUSION(opus::fp16_t)
         break;
     }
 #if(__CUDA_ARCH__ >= 800 || !defined(__CUDA_ARCH__))
-    case at::ScalarType::BFloat16: {
+    case AITER_DTYPE_bf16: {
         DISPATCH_AR_FUSION(opus::bf16_t)
         break;
     }
@@ -474,182 +438,965 @@ void _fused_allreduce_rmsnorm(fptr_t _fa,
 #undef DISPATCH_AR_FUSION
 }
 
-void fused_allreduce_rmsnorm(fptr_t _fa,
-                             torch::Tensor& inp,
-                             torch::Tensor& res_inp,
-                             torch::Tensor& res_out,
-                             torch::Tensor& out,
-                             torch::Tensor& w,
-                             float eps,
-                             std::optional<torch::Tensor> reg_buffer,
-                             bool use_1stage)
+static bool _can_pack_2d_last_dim_slice(const aiter_tensor_t& inp, int m, int n)
 {
-    auto fa = reinterpret_cast<aiter::CustomAllreduce*>(_fa);
-    INSTRUMENTATION("fused_allreduce_rmsnorm", inp, out, fa->rank_, fa->world_size_);
-    const at::hip::OptionalHIPGuardMasqueradingAsCUDA device_guard(device_of(inp));
-    auto stream = c10::hip::getCurrentHIPStreamMasqueradingAsCUDA().stream();
-    TORCH_CHECK_EQ(inp.scalar_type(), out.scalar_type());
-    TORCH_CHECK_EQ(inp.scalar_type(), res_inp.scalar_type());
-    TORCH_CHECK_EQ(inp.numel(), out.numel());
-    TORCH_CHECK_EQ(inp.numel(), res_inp.numel());
-    int n          = w.numel();
-    int m          = inp.numel() / n;
-    auto scale_out = torch::Tensor();
-
-    if(reg_buffer.has_value())
-    {
-        auto input_size = inp.numel() * inp.element_size();
-        TORCH_CHECK(input_size <= reg_buffer.value().numel() * reg_buffer.value().element_size(),
-                    "registered buffer is too small to contain the input");
-        HIP_CALL(hipMemcpyAsync(reg_buffer.value().data_ptr(),
-                                inp.data_ptr(),
-                                input_size,
-                                hipMemcpyDeviceToDevice,
-                                stream));
-        _fused_allreduce_rmsnorm(_fa,
-                                 reg_buffer.value(),
-                                 res_inp,
-                                 res_out,
-                                 out,
-                                 scale_out,
-                                 w,
-                                 eps,
-                                 m,
-                                 n,
-                                 use_1stage,
-                                 stream);
-    }
-    else
-    {
-        _fused_allreduce_rmsnorm(
-            _fa, inp, res_inp, res_out, out, scale_out, w, eps, m, n, use_1stage, stream);
-    }
+    return inp.dim() == 2 && inp.size(0) == m && inp.size(-1) == n &&
+           inp.stride(-1) == 1 && inp.stride(0) >= n && !inp.is_contiguous();
 }
 
-void fused_allreduce_rmsnorm_quant(fptr_t _fa,
-                                   torch::Tensor& inp,
-                                   torch::Tensor& res_inp,
-                                   torch::Tensor& res_out,
-                                   torch::Tensor& out,
-                                   torch::Tensor& scale_out,
-                                   torch::Tensor& w,
-                                   float eps,
-                                   std::optional<torch::Tensor> reg_buffer,
-                                   bool use_1stage)
+static void _copy_input_to_registered_buffer(const aiter_tensor_t& inp,
+                                             int m,
+                                             int n,
+                                             hipStream_t stream,
+                                             int64_t reg_ptr,
+                                             int64_t reg_bytes)
 {
-    const at::hip::OptionalHIPGuardMasqueradingAsCUDA device_guard(device_of(inp));
-    auto stream = c10::hip::getCurrentHIPStreamMasqueradingAsCUDA().stream();
-    TORCH_CHECK_EQ(inp.scalar_type(), res_inp.scalar_type());
-    TORCH_CHECK_EQ(inp.numel(), res_inp.numel());
-    int n = w.numel();
-    int m = inp.numel() / n;
+    int64_t data_bytes = inp.numel() * inp.element_size();
+    if(data_bytes > reg_bytes)
+        throw std::runtime_error("registered buffer is too small to contain the input");
 
-    if(reg_buffer.has_value())
+    if(_can_pack_2d_last_dim_slice(inp, m, n))
     {
-        auto input_size = inp.numel() * inp.element_size();
-        TORCH_CHECK(input_size <= reg_buffer.value().numel() * reg_buffer.value().element_size(),
-                    "registered buffer is too small to contain the input");
-        HIP_CALL(hipMemcpyAsync(reg_buffer.value().data_ptr(),
-                                inp.data_ptr(),
-                                input_size,
-                                hipMemcpyDeviceToDevice,
-                                stream));
-        _fused_allreduce_rmsnorm(_fa,
-                                 reg_buffer.value(),
-                                 res_inp,
-                                 res_out,
-                                 out,
-                                 scale_out,
-                                 w,
-                                 eps,
-                                 m,
-                                 n,
-                                 use_1stage,
-                                 stream);
+        size_t row_bytes = static_cast<size_t>(n) * inp.element_size();
+        size_t src_pitch = static_cast<size_t>(inp.stride(0)) * inp.element_size();
+        HIP_CALL(hipMemcpy2DAsync((void*)reg_ptr,
+                                  row_bytes,
+                                  inp.data_ptr(),
+                                  src_pitch,
+                                  row_bytes,
+                                  static_cast<size_t>(m),
+                                  hipMemcpyDeviceToDevice,
+                                  stream));
+        return;
     }
-    else
-    {
-        _fused_allreduce_rmsnorm(
-            _fa, inp, res_inp, res_out, out, scale_out, w, eps, m, n, use_1stage, stream);
-    }
+
+    HIP_CALL(hipMemcpyAsync((void*)reg_ptr,
+                            inp.data_ptr(),
+                            data_bytes,
+                            hipMemcpyDeviceToDevice,
+                            stream));
 }
 
-void dispose(fptr_t _fa)
-{
-    auto fa = reinterpret_cast<aiter::CustomAllreduce*>(_fa);
-    delete fa;
-}
-
-int64_t meta_size() { return sizeof(aiter::Signal); }
+// ---- Buffer registration ----
 
 void register_input_buffer(fptr_t _fa,
-                     torch::Tensor& t,
-                     const std::vector<torch::Tensor>& handles,
-                     const std::vector<int64_t>& offsets)
+                           int64_t self_ptr,
+                           const std::vector<int64_t>& ipc_handle_ptrs,
+                           const std::vector<int64_t>& offsets)
 {
     auto fa = reinterpret_cast<aiter::CustomAllreduce*>(_fa);
-    fa->register_input_buffer(handles, offsets, t.data_ptr());
+    int world_size = ipc_handle_ptrs.size();
+    std::vector<hipIpcMemHandle_t> ipc_handles(world_size);
+    for(int i = 0; i < world_size; i++)
+    {
+        std::memcpy(&ipc_handles[i], (void*)ipc_handle_ptrs[i], sizeof(hipIpcMemHandle_t));
+    }
+    fa->register_input_buffer(ipc_handles.data(), offsets.data(), (void*)self_ptr);
 }
 
 void register_output_buffer(fptr_t _fa,
-                            torch::Tensor& t,
-                            const std::vector<torch::Tensor>& handles,
+                            int64_t self_ptr,
+                            const std::vector<int64_t>& ipc_handle_ptrs,
                             const std::vector<int64_t>& offsets)
 {
     auto fa = reinterpret_cast<aiter::CustomAllreduce*>(_fa);
-    fa->register_output_buffer(handles, offsets, t.data_ptr());
+    int world_size = ipc_handle_ptrs.size();
+    std::vector<hipIpcMemHandle_t> ipc_handles(world_size);
+    for(int i = 0; i < world_size; i++)
+    {
+        std::memcpy(&ipc_handles[i], (void*)ipc_handle_ptrs[i], sizeof(hipIpcMemHandle_t));
+    }
+    fa->register_output_buffer(ipc_handles.data(), offsets.data(), (void*)self_ptr);
 }
 
-std::tuple<torch::Tensor, torch::Tensor> get_graph_buffer_ipc_meta(fptr_t _fa)
+int64_t get_graph_buffer_count(fptr_t _fa)
 {
-    auto fa                      = reinterpret_cast<aiter::CustomAllreduce*>(_fa);
-    auto [handle_bytes, offsets] = fa->get_graph_buffer_ipc_meta();
-    auto options                 = torch::TensorOptions().dtype(torch::kUInt8).device(torch::kCPU);
-    auto handles = torch::empty({static_cast<int64_t>(handle_bytes.size())}, options);
-    std::memcpy(handles.data_ptr(), handle_bytes.data(), handle_bytes.size());
+    auto fa = reinterpret_cast<aiter::CustomAllreduce*>(_fa);
+    return (int64_t)(fa->graph_unreg_input_buffers_.size() +
+                     fa->graph_unreg_output_buffers_.size());
+}
 
-    torch::Tensor offset_tensor =
-        torch::from_blob(offsets.data(), {static_cast<int64_t>(offsets.size())}, torch::kInt64)
-            .clone();
-    return {handles, offset_tensor};
+void get_graph_buffer_ipc_meta(fptr_t _fa,
+                               int64_t handle_out,
+                               int64_t offset_out)
+{
+    auto fa = reinterpret_cast<aiter::CustomAllreduce*>(_fa);
+    auto [handle_bytes, offsets] = fa->get_graph_buffer_ipc_meta();
+    std::memcpy((void*)handle_out, handle_bytes.data(), handle_bytes.size());
+    std::memcpy((void*)offset_out, offsets.data(), offsets.size() * sizeof(int64_t));
 }
 
 void register_graph_buffers(fptr_t _fa,
-                            const std::vector<torch::Tensor>& handles,
-                            const std::vector<torch::Tensor>& offsets)
+                            const std::vector<int64_t>& handle_ptrs,
+                            const std::vector<int64_t>& offset_ptrs)
 {
     auto fa = reinterpret_cast<aiter::CustomAllreduce*>(_fa);
-    fa->register_graph_buffers(handles, offsets);
+    int world_size = handle_ptrs.size();
+    std::vector<const void*> handles(world_size);
+    std::vector<const int64_t*> offsets(world_size);
+    for(int i = 0; i < world_size; i++)
+    {
+        handles[i] = (const void*)handle_ptrs[i];
+        offsets[i] = (const int64_t*)offset_ptrs[i];
+    }
+    fa->register_graph_buffers(handles.data(), offsets.data());
 }
+
+// ---- ROCm-specific utilities ----
 
 #ifdef USE_ROCM
 
-void free_meta_buffer(void* buffer) { HIP_CALL(hipFree(buffer)); }
-
-torch::Tensor get_meta_buffer_ipc_handle(torch::Tensor& inp)
+int64_t allocate_meta_buffer(int64_t size)
 {
-    auto options     = torch::TensorOptions().dtype(torch::kUInt8).device(torch::kCPU);
-    auto data_handle = torch::empty({static_cast<int64_t>(sizeof(hipIpcMemHandle_t))}, options);
-    HIP_CALL(hipIpcGetMemHandle((hipIpcMemHandle_t*)data_handle.data_ptr(), inp.data_ptr()));
-    return data_handle;
-}
-
-torch::Tensor allocate_meta_buffer(int64_t size)
-{
-    auto device_index = c10::hip::current_device();
-    at::DeviceGuard device_guard(at::Device(at::DeviceType::CUDA, device_index));
+    int device_index;
+    HIP_CALL(hipGetDevice(&device_index));
+    HipDeviceGuard device_guard(device_index);
+    hipStream_t stream = aiter::getCurrentHIPStream();
     void* buffer;
     hipStreamCaptureMode mode = hipStreamCaptureModeRelaxed;
-    auto stream               = c10::hip::getCurrentHIPStreamMasqueradingAsCUDA().stream();
     HIP_CALL(hipThreadExchangeStreamCaptureMode(&mode));
     HIP_CALL(hipExtMallocWithFlags((void**)&buffer, size, hipDeviceMallocUncached));
     HIP_CALL(hipMemsetAsync(buffer, 0, size, stream));
     HIP_CALL(hipStreamSynchronize(stream));
     HIP_CALL(hipThreadExchangeStreamCaptureMode(&mode));
-    auto options = torch::TensorOptions().dtype(torch::kI8).device(torch::kCUDA, device_index);
-    return torch::from_blob(buffer, {size}, free_meta_buffer, options);
+    return (int64_t)buffer;
+}
+
+void free_meta_buffer(int64_t ptr)
+{
+    HIP_CALL(hipFree((void*)ptr));
+}
+
+int64_t allocate_data_buffer(int64_t size)
+{
+    // Cached device allocation for the IPC input pool. Unlike the meta buffer
+    // (uncached sync flags), this holds bulk data and must be exportable via
+    // hipIpcGetMemHandle, so it uses a plain hipMalloc instead of PyTorch's
+    // caching allocator (whose expandable-segment pool pointers cannot be
+    // exported). Not zero-initialized: the pool is overwritten before use.
+    int device_index;
+    HIP_CALL(hipGetDevice(&device_index));
+    HipDeviceGuard device_guard(device_index);
+    void* buffer;
+    HIP_CALL(hipMalloc((void**)&buffer, size));
+    return (int64_t)buffer;
+}
+
+void get_meta_buffer_ipc_handle(int64_t inp_ptr, int64_t out_handle_ptr)
+{
+    HIP_CALL(hipIpcGetMemHandle((hipIpcMemHandle_t*)out_handle_ptr, (void*)inp_ptr));
 }
 
 #endif
+
+// ---- Public collective APIs ----
+
+void all_reduce(fptr_t _fa,
+                const aiter_tensor_t& inp,
+                const aiter_tensor_t& out,
+                bool use_new, bool open_fp8_quant,
+                int64_t reg_inp_ptr, int64_t reg_inp_bytes)
+{
+    HipDeviceGuard device_guard(inp.device_id);
+    hipStream_t stream = aiter::getCurrentHIPStream();
+    auto dtype     = inp.dtype();
+    int64_t numel  = inp.numel();
+    int64_t data_bytes = numel * inp.element_size();
+
+    void* actual_inp = inp.data_ptr();
+    void* actual_out = out.data_ptr();
+
+    // reg_inp_ptr == 0 means the input tensor itself is IPC-registered
+    // (graph mode), so the write-mode kernel can directly write to peer
+    // GPUs via IPC-registered output buffers.  In eager mode (reg_inp_ptr
+    // != 0) the output is not IPC-registered, kernel uses temp-buffer path.
+    bool is_broadcast_reg_outptr = (reg_inp_ptr == 0);
+
+    // The lamport kernels read only this rank's input, so the copy into the
+    // registered pool is skipped for the messages they take.
+    if(reg_inp_ptr != 0 &&
+       !lamportSkipsCopyIn(_fa, actual_inp, dtype, numel, use_new, open_fp8_quant))
+    {
+        if(data_bytes > reg_inp_bytes)
+            throw std::runtime_error("registered buffer is too small to contain the input");
+        HIP_CALL(hipMemcpyAsync((void*)reg_inp_ptr, actual_inp, data_bytes,
+                                hipMemcpyDeviceToDevice, stream));
+        actual_inp = (void*)reg_inp_ptr;
+    }
+
+    _all_reduce(_fa, actual_inp, actual_out, numel, dtype,
+                use_new, open_fp8_quant, is_broadcast_reg_outptr);
+}
+
+void all_reduce_add(fptr_t _fa,
+                    const aiter_tensor_t& inp,
+                    const aiter_tensor_t& addend,
+                    const aiter_tensor_t& out,
+                    bool use_new, bool open_fp8_quant,
+                    int64_t reg_inp_ptr, int64_t reg_inp_bytes)
+{
+    HipDeviceGuard device_guard(inp.device_id);
+    if(addend.dtype() != inp.dtype() || addend.numel() != inp.numel() ||
+       out.dtype() != inp.dtype() || out.numel() != inp.numel())
+        throw std::runtime_error(
+            "all_reduce_add: addend and out must match inp dtype and numel");
+    if(reinterpret_cast<uintptr_t>(inp.data_ptr()) % 16 != 0 ||
+       reinterpret_cast<uintptr_t>(addend.data_ptr()) % 16 != 0)
+        throw std::runtime_error("all_reduce_add: inp and addend must be 16-byte aligned");
+    // The registered input buffer stages inp + addend for the paths without a
+    // fused add, so it is required even when inp is registered.
+    if(reg_inp_ptr == 0)
+        throw std::runtime_error("all_reduce_add: requires the registered input buffer");
+    if(inp.numel() * inp.element_size() > reg_inp_bytes)
+        throw std::runtime_error("registered buffer is too small to contain the input");
+
+    _all_reduce(_fa, inp.data_ptr(), out.data_ptr(), inp.numel(), inp.dtype(),
+                use_new, open_fp8_quant, /*is_broadcast_reg_outptr=*/false,
+                addend.data_ptr(), (void*)reg_inp_ptr);
+}
+
+bool all_reduce_one_shot(fptr_t _fa, const aiter_tensor_t& inp, bool registered_input)
+{
+    auto fa = reinterpret_cast<aiter::CustomAllreduce*>(_fa);
+    // Same broadcast flag as all_reduce -> _all_reduce (bf16 never broadcasts).
+    bool is_broadcast_reg_outptr = registered_input && inp.dtype() != AITER_DTYPE_bf16;
+    return fa->runs_one_shot(inp.numel() * inp.element_size(), inp.element_size(),
+                             is_broadcast_reg_outptr);
+}
+
+void reduce_scatter(fptr_t _fa,
+                    const aiter_tensor_t& inp,
+                    const aiter_tensor_t& out,
+                    int64_t m, int64_t n, int64_t k,
+                    int64_t split_dim,
+                    int64_t reg_ptr, int64_t reg_bytes)
+{
+    HipDeviceGuard device_guard(inp.device_id);
+    hipStream_t stream = aiter::getCurrentHIPStream();
+    auto dtype         = inp.dtype();
+    int64_t data_bytes = inp.numel() * inp.element_size();
+    auto sd            = static_cast<aiter::ReduceScatterSplitDim>(split_dim);
+
+    if(reg_ptr != 0)
+    {
+        if(data_bytes > reg_bytes)
+            throw std::runtime_error("registered buffer is too small to contain the input");
+        HIP_CALL(hipMemcpyAsync((void*)reg_ptr, inp.data_ptr(), data_bytes,
+                                hipMemcpyDeviceToDevice, stream));
+        _reduce_scatter(_fa, (void*)reg_ptr, out.data_ptr(),
+                        static_cast<int>(m), static_cast<int>(n), static_cast<int>(k),
+                        sd, dtype);
+    }
+    else
+    {
+        _reduce_scatter(_fa, inp.data_ptr(), out.data_ptr(),
+                        static_cast<int>(m), static_cast<int>(n), static_cast<int>(k),
+                        sd, dtype);
+    }
+}
+
+void all_gather_reg(fptr_t _fa,
+                    const aiter_tensor_t& inp,
+                    const aiter_tensor_t& out,
+                    int64_t dim)
+{
+    HipDeviceGuard device_guard(inp.device_id);
+    int64_t last_dim_size = inp.size(-1);
+    _all_gather(_fa, inp.data_ptr(), out.data_ptr(), inp.numel(), inp.dtype(),
+                last_dim_size, dim);
+}
+
+void all_gather_lastdim_add(fptr_t _fa,
+                            const aiter_tensor_t& inp,
+                            const aiter_tensor_t& out,
+                            const aiter_tensor_t& add_b,
+                            std::optional<aiter_tensor_t> add_c,
+                            int64_t reg_ptr,
+                            int64_t reg_bytes)
+{
+    HipDeviceGuard device_guard(inp.device_id);
+    hipStream_t stream = aiter::getCurrentHIPStream();
+    auto fa = reinterpret_cast<aiter::CustomAllreduce*>(_fa);
+    if(inp.dtype() != AITER_DTYPE_bf16 && inp.dtype() != AITER_DTYPE_fp16)
+        throw std::runtime_error("all_gather_lastdim_add supports bfloat16 and float16 only");
+    if(inp.dim() != 2 || !inp.is_contiguous())
+        throw std::runtime_error("all_gather_lastdim_add needs a contiguous 2D inp");
+    if(reinterpret_cast<uintptr_t>(inp.data_ptr()) % 16 != 0)
+        throw std::runtime_error("all_gather_lastdim_add: inp must be 16-byte aligned");
+    int64_t rows = inp.size(0);
+    int64_t last_dim_size = inp.size(-1);
+    auto check_full = [&](const aiter_tensor_t& t, const char* name) {
+        if(t.dim() != 2 || t.size(0) != rows || t.size(1) != last_dim_size * fa->world_size_ ||
+           t.dtype() != inp.dtype() || t.device_id != inp.device_id || !t.is_contiguous())
+            throw std::runtime_error(std::string("all_gather_lastdim_add: ") + name +
+                                     " must be contiguous [rows, n * world_size] with inp's "
+                                     "dtype and device");
+        if(reinterpret_cast<uintptr_t>(t.data_ptr()) % 16 != 0)
+            throw std::runtime_error(std::string("all_gather_lastdim_add: ") + name +
+                                     " must be 16-byte aligned");
+    };
+    check_full(out, "out");
+    check_full(add_b, "add_b");
+    if(add_c.has_value())
+        check_full(*add_c, "add_c");
+    if(inp.numel() == 0)
+        return;
+    if(out.data_ptr() == add_b.data_ptr() ||
+       (add_c.has_value() && out.data_ptr() == add_c->data_ptr()))
+        throw std::runtime_error("all_gather_lastdim_add: out must not alias add_b or add_c");
+    void* src = inp.data_ptr();
+    if(reg_ptr != 0)
+    {
+        // unregistered input: stage it into the registered pool first
+        int64_t data_bytes = inp.numel() * inp.element_size();
+        if(data_bytes > reg_bytes)
+            throw std::runtime_error("registered buffer is too small to contain the input");
+        HIP_CALL(hipMemcpyAsync(
+            (void*)reg_ptr, inp.data_ptr(), data_bytes, hipMemcpyDeviceToDevice, stream));
+        src = (void*)reg_ptr;
+    }
+    const void* c = add_c.has_value() ? add_c->data_ptr() : nullptr;
+    if(inp.dtype() == AITER_DTYPE_bf16)
+        fa->dispatchAllGatherLastDimAdd<opus::bf16_t>(
+            stream,
+            reinterpret_cast<opus::bf16_t*>(src),
+            reinterpret_cast<opus::bf16_t*>(out.data_ptr()),
+            inp.numel(),
+            last_dim_size,
+            reinterpret_cast<const opus::bf16_t*>(add_b.data_ptr()),
+            reinterpret_cast<const opus::bf16_t*>(c));
+    else
+        fa->dispatchAllGatherLastDimAdd<opus::fp16_t>(
+            stream,
+            reinterpret_cast<opus::fp16_t*>(src),
+            reinterpret_cast<opus::fp16_t*>(out.data_ptr()),
+            inp.numel(),
+            last_dim_size,
+            reinterpret_cast<const opus::fp16_t*>(add_b.data_ptr()),
+            reinterpret_cast<const opus::fp16_t*>(c));
+}
+
+void all_gather_unreg(fptr_t _fa,
+                      const aiter_tensor_t& inp,
+                      int64_t reg_buffer,
+                      const aiter_tensor_t& out,
+                      int64_t reg_bytes,
+                      int64_t dim)
+{
+    HipDeviceGuard device_guard(inp.device_id);
+    hipStream_t stream = aiter::getCurrentHIPStream();
+    int64_t data_bytes = inp.numel() * inp.element_size();
+    int64_t last_dim_size = inp.size(-1);
+
+    if(data_bytes > reg_bytes)
+        throw std::runtime_error("registered buffer is too small to contain the input");
+    if(data_bytes != 0)
+    {
+        HIP_CALL(hipMemcpyAsync(
+            (void*)reg_buffer, inp.data_ptr(), data_bytes, hipMemcpyDeviceToDevice, stream));
+    }
+    _all_gather(_fa, (void*)reg_buffer, out.data_ptr(), inp.numel(), inp.dtype(),
+                last_dim_size, dim);
+}
+
+void all_gatherv(fptr_t _fa,
+                 std::vector<aiter_tensor_t> const& inps,
+                 std::vector<aiter_tensor_t> const& outs,
+                 std::vector<int64_t> const& sizes,
+                 int64_t reg_buffer,
+                 int64_t reg_bytes)
+{
+    auto fa     = reinterpret_cast<aiter::CustomAllreduce*>(_fa);
+    const int n = static_cast<int>(inps.size());
+    AITER_CHECK(n == static_cast<int>(outs.size()), "all_gatherv needs one output per input");
+    AITER_CHECK(0 < n && n <= aiter::kAllGatherVMax,
+                "all_gatherv takes 1 to ",
+                aiter::kAllGatherVMax,
+                " tensors");
+    AITER_CHECK(static_cast<int>(sizes.size()) == fa->world_size_,
+                "all_gatherv needs one size per rank");
+    int64_t total_rows = 0, max_rows = 0;
+    for(int64_t s : sizes)
+    {
+        total_rows += s;
+        max_rows = std::max(max_rows, s);
+    }
+    AITER_CHECK(total_rows > 0, "all_gatherv needs at least one row");
+    HipDeviceGuard device_guard(outs[0].device_id);
+    hipStream_t stream = aiter::getCurrentHIPStream();
+
+    void* in_ptrs[aiter::kAllGatherVMax];
+    int64_t in_off[aiter::kAllGatherVMax];
+    void* out_ptrs[aiter::kAllGatherVMax];
+    int64_t row_bytes[aiter::kAllGatherVMax];
+    // reg_buffer != 0: the inputs are copied into that registered buffer, each
+    // at an offset every rank computes alike (16-byte aligned, `max_rows` rows
+    // apart) since peers read it there; otherwise each is read where it is.
+    int64_t staged = 0;
+    for(int i = 0; i < n; ++i)
+    {
+        AITER_CHECK(inps[i].size(0) == sizes[fa->rank_],
+                    "all_gatherv input rows differ from this rank's size");
+        row_bytes[i] = outs[i].numel() * outs[i].element_size() / total_rows;
+        out_ptrs[i]  = outs[i].data_ptr();
+        if(reg_buffer == 0)
+        {
+            in_ptrs[i] = inps[i].data_ptr();
+            in_off[i]  = 0;
+            continue;
+        }
+        const int64_t slot = (max_rows * row_bytes[i] + 15) / 16 * 16;
+        if(staged + slot > reg_bytes)
+            throw std::runtime_error("registered buffer is too small to contain the inputs");
+        const int64_t bytes = inps[i].numel() * inps[i].element_size();
+        if(bytes > 0)
+            HIP_CALL(hipMemcpyAsync(reinterpret_cast<uint8_t*>(reg_buffer) + staged,
+                                    inps[i].data_ptr(),
+                                    bytes,
+                                    hipMemcpyDeviceToDevice,
+                                    stream));
+        in_ptrs[i] = reinterpret_cast<void*>(reg_buffer);
+        in_off[i]  = staged;
+        staged += slot;
+    }
+    fa->dispatchAllGatherV(stream, n, in_ptrs, in_off, out_ptrs, row_bytes, sizes.data());
+}
+
+// Checks the caller's buffers before a fused AR+RMSNorm launch: the
+// dispatcher casts every buffer by inp's dtype, on inp's device, and the
+// kernels address them as dense rows, writing out_rows rows of out_n to out
+// and m rows of n to res_out, and reading m rows of n from res_inp when
+// read_res_inp.
+static void _check_fused_ar_rms_buffers(const char* op,
+                                        const aiter_tensor_t& inp,
+                                        const aiter_tensor_t& res_inp,
+                                        const aiter_tensor_t& res_out,
+                                        const aiter_tensor_t& out,
+                                        const aiter_tensor_t& w,
+                                        int64_t m,
+                                        int64_t n,
+                                        int64_t out_n,
+                                        int64_t out_rows,
+                                        bool read_res_inp)
+{
+    auto fail = [op](const std::string& what) {
+        throw std::runtime_error(std::string(op) + ": " + what);
+    };
+    if(static_cast<int64_t>(out.numel()) < out_rows * out_n)
+        fail("out is smaller than the rows the kernel writes");
+    if(static_cast<int64_t>(res_out.numel()) < m * n)
+        fail("res_out must hold every input row");
+    if(read_res_inp && static_cast<int64_t>(res_inp.numel()) < m * n)
+        fail("res_inp must hold every input row");
+    for(auto [t, name] : {std::pair{&out, "out"},
+                          std::pair{&res_out, "res_out"},
+                          std::pair{&res_inp, "res_inp"},
+                          std::pair{&w, "w"}})
+    {
+        if(t == &res_inp && !read_res_inp)
+            continue;
+        if(t->dtype() != inp.dtype() || t->device_id != inp.device_id)
+            fail(std::string(name) + " must match the input's dtype and device");
+        if(!t->is_contiguous())
+            fail(std::string(name) + " must be contiguous");
+    }
+}
+
+void fused_allreduce_rmsnorm(fptr_t _fa,
+                             const aiter_tensor_t& inp,
+                             const aiter_tensor_t& res_inp,
+                             const aiter_tensor_t& res_out,
+                             const aiter_tensor_t& out,
+                             const aiter_tensor_t& w,
+                             double eps,
+                             int64_t reg_ptr,
+                             int64_t reg_bytes,
+                             bool use_1stage,
+                             bool gemma_norm,
+                             int64_t num_norm_rows,
+                             bool skip_residual)
+{
+    HipDeviceGuard device_guard(inp.device_id);
+    hipStream_t stream = aiter::getCurrentHIPStream();
+    auto dtype     = inp.dtype();
+    int input_n = (int)inp.size(-1);
+    int n = (int)w.numel();
+    int m = (int)(inp.numel() / input_n);
+    int out_n = (int)out.size(-1);
+    if(input_n != n || out_n != n)
+    {
+        throw std::runtime_error(
+            "fused allreduce rmsnorm requires input/output width == weight width; "
+            "use fused_allreduce_rmsnorm_pad for padded storage or padded outputs");
+    }
+    // res_inp is not read when skip_residual is set.
+    if((!skip_residual && (int)res_inp.size(-1) != n) || (int)res_out.size(-1) != n)
+    {
+        throw std::runtime_error(
+            "fused allreduce rmsnorm requires residual input/output width == weight width");
+    }
+    // The kernels write the first norm_rows rows of out and all m rows of
+    // res_out, and read all m rows of res_inp unless skip_residual.
+    const int64_t norm_rows = (num_norm_rows < 0 || num_norm_rows > m) ? m : num_norm_rows;
+    _check_fused_ar_rms_buffers("fused allreduce rmsnorm",
+                                inp,
+                                res_inp,
+                                res_out,
+                                out,
+                                w,
+                                m,
+                                n,
+                                n,
+                                norm_rows,
+                                !skip_residual);
+
+    if(reg_ptr != 0)
+    {
+        _copy_input_to_registered_buffer(inp, m, input_n, stream, reg_ptr, reg_bytes);
+        _fused_allreduce_rmsnorm(_fa,
+                                 (void*)reg_ptr,
+                                 res_inp.data_ptr(),
+                                 res_out.data_ptr(),
+                                 out.data_ptr(),
+                                 nullptr,
+                                 w.data_ptr(),
+                                 dtype,
+                                 (float)eps,
+                                 m,
+                                 input_n,
+                                 n,
+                                 out_n,
+                                 use_1stage,
+                                 gemma_norm,
+                                 nullptr,
+                                 (int)num_norm_rows,
+                                 skip_residual);
+    }
+    else
+    {
+        _fused_allreduce_rmsnorm(_fa,
+                                 inp.data_ptr(),
+                                 res_inp.data_ptr(),
+                                 res_out.data_ptr(),
+                                 out.data_ptr(),
+                                 nullptr,
+                                 w.data_ptr(),
+                                 dtype,
+                                 (float)eps,
+                                 m,
+                                 input_n,
+                                 n,
+                                 out_n,
+                                 use_1stage,
+                                 gemma_norm,
+                                 nullptr,
+                                 (int)num_norm_rows,
+                                 skip_residual);
+    }
+}
+
+void fused_allreduce_rmsnorm_pad(fptr_t _fa,
+                                 const aiter_tensor_t& inp,
+                                 const aiter_tensor_t& res_inp,
+                                 const aiter_tensor_t& res_out,
+                                 const aiter_tensor_t& out,
+                                 const aiter_tensor_t& w,
+                                 double eps,
+                                 int64_t reg_ptr, int64_t reg_bytes,
+                                 bool use_1stage,
+                                 bool gemma_norm)
+{
+    HipDeviceGuard device_guard(inp.device_id);
+    hipStream_t stream = aiter::getCurrentHIPStream();
+    auto dtype     = inp.dtype();
+    int input_n = (int)inp.size(-1);
+    int n = (int)w.numel();
+    int m = (int)(inp.numel() / input_n);
+    int out_n = (int)out.size(-1);
+    if(input_n < n)
+    {
+        throw std::runtime_error(
+            "fused allreduce rmsnorm pad requires input width >= weight width");
+    }
+    if((int)res_inp.size(-1) != n || (int)res_out.size(-1) != n)
+    {
+        throw std::runtime_error(
+            "fused allreduce rmsnorm pad requires residual input/output width == weight width");
+    }
+    // The pad kernels write every row of out and res_out.
+    _check_fused_ar_rms_buffers(
+        "fused allreduce rmsnorm pad", inp, res_inp, res_out, out, w, m, n, out_n, m, true);
+
+    if(reg_ptr != 0)
+    {
+        _copy_input_to_registered_buffer(inp, m, input_n, stream, reg_ptr, reg_bytes);
+        _fused_allreduce_rmsnorm(_fa,
+                                 (void*)reg_ptr, res_inp.data_ptr(), res_out.data_ptr(),
+                                 out.data_ptr(), nullptr, w.data_ptr(),
+                                 dtype, (float)eps, m, input_n, n, out_n, use_1stage, gemma_norm);
+    }
+    else
+    {
+        _fused_allreduce_rmsnorm(_fa,
+                                 inp.data_ptr(), res_inp.data_ptr(), res_out.data_ptr(),
+                                 out.data_ptr(), nullptr, w.data_ptr(),
+                                 dtype, (float)eps, m, input_n, n, out_n, use_1stage, gemma_norm);
+    }
+}
+
+void fused_allreduce_rmsnorm_quant(fptr_t _fa,
+                                   const aiter_tensor_t& inp,
+                                   const aiter_tensor_t& res_inp,
+                                   const aiter_tensor_t& res_out,
+                                   const aiter_tensor_t& out,
+                                   const aiter_tensor_t& scale_out,
+                                   const aiter_tensor_t& w,
+                                   double eps,
+                                   int64_t reg_ptr, int64_t reg_bytes,
+                                   bool use_1stage,
+                                   bool gemma_norm,
+                                   int64_t bf16_out_ptr)
+{
+    HipDeviceGuard device_guard(inp.device_id);
+    hipStream_t stream = aiter::getCurrentHIPStream();
+    auto dtype     = inp.dtype();
+    int input_n = (int)inp.size(-1);
+    int n = (int)w.numel();
+    int m = (int)(inp.numel() / input_n);
+    if(input_n != n)
+    {
+        throw std::runtime_error(
+            "fused allreduce rmsnorm quant requires input width == weight width");
+    }
+
+    // bf16_out_ptr is an opaque data pointer (0 = not requested). When non-zero
+    // the kernel also writes the pre-quantization bf16/fp16 normed output, used
+    // by v32 DSA models (e.g. GLM-5.2) whose indexer GEMMs consume bf16.
+    void* bf16_out = reinterpret_cast<void*>(bf16_out_ptr);
+
+    if(reg_ptr != 0)
+    {
+        _copy_input_to_registered_buffer(inp, m, input_n, stream, reg_ptr, reg_bytes);
+        _fused_allreduce_rmsnorm(_fa,
+                                 (void*)reg_ptr, res_inp.data_ptr(), res_out.data_ptr(),
+                                 out.data_ptr(), scale_out.data_ptr(), w.data_ptr(),
+                                 dtype, (float)eps, m, input_n, n, n, use_1stage, gemma_norm,
+                                 bf16_out);
+    }
+    else
+    {
+        _fused_allreduce_rmsnorm(_fa,
+                                 inp.data_ptr(), res_inp.data_ptr(), res_out.data_ptr(),
+                                 out.data_ptr(), scale_out.data_ptr(), w.data_ptr(),
+                                 dtype, (float)eps, m, input_n, n, n, use_1stage, gemma_norm,
+                                 bf16_out);
+    }
+}
+
+void fused_allreduce_rmsnorm_quant_per_group(fptr_t _fa,
+                                             const aiter_tensor_t& inp,
+                                             const aiter_tensor_t& res_inp,
+                                             const aiter_tensor_t& res_out,
+                                             const aiter_tensor_t& out,
+                                             const aiter_tensor_t& scale_out,
+                                             const aiter_tensor_t& w,
+                                             double eps,
+                                             int64_t group_size,
+                                             int64_t reg_ptr, int64_t reg_bytes,
+                                             bool use_1stage,
+                                             int64_t bf16_out_ptr,
+                                             bool transpose_scale,
+                                             bool gemma_norm)
+{
+    HipDeviceGuard device_guard(inp.device_id);
+    hipStream_t stream = aiter::getCurrentHIPStream();
+    auto dtype     = inp.dtype();
+    int64_t numel  = inp.numel();
+    int64_t data_bytes = numel * inp.element_size();
+    int n = (int)w.numel();
+    int m = (int)(numel / w.numel());
+
+    auto fa = reinterpret_cast<aiter::CustomAllreduce*>(_fa);
+
+    void* inp_ptr = inp.data_ptr();
+    if(reg_ptr != 0)
+    {
+        _copy_input_to_registered_buffer(inp, m, n, stream, reg_ptr, reg_bytes);
+        inp_ptr = (void*)reg_ptr;
+    }
+
+    // bf16_out_ptr is an opaque data pointer (0 = not requested). When non-zero
+    // the fused kernel writes the pre-quantization bf16/fp16 normed output so
+    // GDN-style callers can keep an unquantized view without launching a
+    // separate per-group quant kernel.
+    void* bf16_out = reinterpret_cast<void*>(bf16_out_ptr);
+
+    switch(dtype)
+    {
+#if(__CUDA_ARCH__ >= 800 || !defined(__CUDA_ARCH__))
+    case AITER_DTYPE_bf16: {
+        fa->dispatchFusedAllReduceRMSNormQuantPerGroup<opus::bf16_t, fp8_type>(
+            stream,
+            reinterpret_cast<opus::bf16_t*>(inp_ptr),
+            reinterpret_cast<opus::bf16_t*>(res_inp.data_ptr()),
+            reinterpret_cast<opus::bf16_t*>(res_out.data_ptr()),
+            reinterpret_cast<fp8_type*>(out.data_ptr()),
+            reinterpret_cast<float*>(scale_out.data_ptr()),
+            reinterpret_cast<opus::bf16_t*>(w.data_ptr()),
+            (float)eps, m, n, (int)group_size, use_1stage,
+            reinterpret_cast<opus::bf16_t*>(bf16_out), transpose_scale, gemma_norm);
+        break;
+    }
+#endif
+    case AITER_DTYPE_fp16: {
+        fa->dispatchFusedAllReduceRMSNormQuantPerGroup<opus::fp16_t, fp8_type>(
+            stream,
+            reinterpret_cast<opus::fp16_t*>(inp_ptr),
+            reinterpret_cast<opus::fp16_t*>(res_inp.data_ptr()),
+            reinterpret_cast<opus::fp16_t*>(res_out.data_ptr()),
+            reinterpret_cast<fp8_type*>(out.data_ptr()),
+            reinterpret_cast<float*>(scale_out.data_ptr()),
+            reinterpret_cast<opus::fp16_t*>(w.data_ptr()),
+            (float)eps, m, n, (int)group_size, use_1stage,
+            reinterpret_cast<opus::fp16_t*>(bf16_out), transpose_scale, gemma_norm);
+        break;
+    }
+    default:
+        throw std::runtime_error(
+            "fused_allreduce_rmsnorm_quant_per_group only supports float16 and bfloat16");
+    }
+}
+
+void fused_allreduce_rmsnorm_mxfp4_quant(fptr_t _fa,
+                                         const aiter_tensor_t& inp,
+                                         const aiter_tensor_t& res_inp,
+                                         const aiter_tensor_t& res_out,
+                                         const aiter_tensor_t& out,
+                                         const aiter_tensor_t& scale_out,
+                                         const aiter_tensor_t& w,
+                                         double eps,
+                                         int64_t reg_ptr, int64_t reg_bytes,
+                                         bool use_1stage,
+                                         int64_t bf16_out_ptr,
+                                         bool gemma_norm,
+                                         bool hadamard_rotate)
+{
+    AITER_CHECK(!hadamard_rotate || get_gpu_arch() == "gfx950",
+                __func__,
+                " hadamard_rotate requires gfx950 hardware FP4 conversion");
+    HipDeviceGuard device_guard(inp.device_id);
+    hipStream_t stream = aiter::getCurrentHIPStream();
+    auto dtype         = inp.dtype();
+    int64_t numel      = inp.numel();
+    int64_t data_bytes = numel * inp.element_size();
+    int n              = (int)w.numel();
+    int m              = (int)(numel / w.numel());
+
+    auto fa = reinterpret_cast<aiter::CustomAllreduce*>(_fa);
+
+    void* inp_ptr = inp.data_ptr();
+    if(reg_ptr != 0)
+    {
+        if(data_bytes > reg_bytes)
+            throw std::runtime_error("registered buffer is too small to contain the input");
+        HIP_CALL(hipMemcpyAsync((void*)reg_ptr, inp.data_ptr(), data_bytes,
+                                hipMemcpyDeviceToDevice, stream));
+        inp_ptr = (void*)reg_ptr;
+    }
+
+    void* bf16_out = reinterpret_cast<void*>(bf16_out_ptr);
+
+    switch(dtype)
+    {
+#if(__CUDA_ARCH__ >= 800 || !defined(__CUDA_ARCH__))
+    case AITER_DTYPE_bf16: {
+        fa->dispatchFusedAllReduceRMSNormQuantMXFP4<opus::bf16_t>(
+            stream,
+            reinterpret_cast<opus::bf16_t*>(inp_ptr),
+            reinterpret_cast<opus::bf16_t*>(res_inp.data_ptr()),
+            reinterpret_cast<opus::bf16_t*>(res_out.data_ptr()),
+            reinterpret_cast<uint8_t*>(out.data_ptr()),
+            reinterpret_cast<uint8_t*>(scale_out.data_ptr()),
+            reinterpret_cast<opus::bf16_t*>(w.data_ptr()),
+            (float)eps, m, n, use_1stage,
+            reinterpret_cast<opus::bf16_t*>(bf16_out), gemma_norm, hadamard_rotate);
+        break;
+    }
+#endif
+    case AITER_DTYPE_fp16: {
+        fa->dispatchFusedAllReduceRMSNormQuantMXFP4<opus::fp16_t>(
+            stream,
+            reinterpret_cast<opus::fp16_t*>(inp_ptr),
+            reinterpret_cast<opus::fp16_t*>(res_inp.data_ptr()),
+            reinterpret_cast<opus::fp16_t*>(res_out.data_ptr()),
+            reinterpret_cast<uint8_t*>(out.data_ptr()),
+            reinterpret_cast<uint8_t*>(scale_out.data_ptr()),
+            reinterpret_cast<opus::fp16_t*>(w.data_ptr()),
+            (float)eps, m, n, use_1stage,
+            reinterpret_cast<opus::fp16_t*>(bf16_out), gemma_norm, hadamard_rotate);
+        break;
+    }
+    default:
+        throw std::runtime_error(
+            "fused_allreduce_rmsnorm_mxfp4_quant only supports float16 and bfloat16");
+    }
+}
+
+void fused_qknorm_allreduce(fptr_t _fa,
+                            const aiter_tensor_t& qkv_in,
+                            const aiter_tensor_t& q_w,
+                            const aiter_tensor_t& k_w,
+                            const aiter_tensor_t& q_out,
+                            const aiter_tensor_t& k_out,
+                            const aiter_tensor_t& v_out,
+                            double eps,
+                            int64_t reg_ptr,
+                            int64_t reg_bytes)
+{
+    HipDeviceGuard device_guard(qkv_in.device_id);
+    hipStream_t stream   = aiter::getCurrentHIPStream();
+    auto dtype           = qkv_in.dtype();
+    int64_t hidden_dim_q = q_w.numel();
+    int64_t hidden_dim_k = k_w.numel();
+    int64_t token_num    = qkv_in.size(0);
+    int64_t hidden_dim_v = qkv_in.size(1) - (hidden_dim_q + hidden_dim_k);
+    auto fa              = reinterpret_cast<aiter::CustomAllreduce*>(_fa);
+    int64_t data_bytes   = qkv_in.numel() * qkv_in.element_size();
+    void* inp_ptr        = qkv_in.data_ptr();
+
+    if(reg_ptr != 0)
+    {
+        if(data_bytes > reg_bytes)
+            throw std::runtime_error("registered buffer is too small to contain the input");
+        HIP_CALL(hipMemcpyAsync((void*)reg_ptr, qkv_in.data_ptr(), data_bytes,
+                                hipMemcpyDeviceToDevice, stream));
+        inp_ptr = (void*)reg_ptr;
+    }
+
+#define DISPATCH_AR_FUSION(DTYPE)                                                           \
+    {                                                                                       \
+        fa->dispatchFusedQKNormAllReduce<DTYPE, false>(stream,                              \
+                                                reinterpret_cast<DTYPE*>(inp_ptr),          \
+                                                reinterpret_cast<DTYPE*>(q_w.data_ptr()),   \
+                                                reinterpret_cast<DTYPE*>(k_w.data_ptr()),   \
+                                                reinterpret_cast<DTYPE*>(q_out.data_ptr()), \
+                                                reinterpret_cast<DTYPE*>(k_out.data_ptr()), \
+                                                reinterpret_cast<DTYPE*>(v_out.data_ptr()), \
+                                                token_num,                                  \
+                                                hidden_dim_q,                               \
+                                                hidden_dim_k,                               \
+                                                hidden_dim_v,                               \
+                                                eps,                                        \
+                                                nullptr,                                    \
+                                                nullptr,                                    \
+                                                0,                                          \
+                                                0);                                         \
+    }
+
+    switch(dtype)
+    {
+    case AITER_DTYPE_fp32: {
+        DISPATCH_AR_FUSION(opus::fp32_t)
+        break;
+    }
+    case AITER_DTYPE_fp16: {
+        DISPATCH_AR_FUSION(opus::fp16_t)
+        break;
+    }
+#if(__CUDA_ARCH__ >= 800 || !defined(__CUDA_ARCH__))
+    case AITER_DTYPE_bf16: {
+        DISPATCH_AR_FUSION(opus::bf16_t)
+        break;
+    }
+#endif
+    default:
+        throw std::runtime_error("custom allreduce only supports float32, float16 and bfloat16");
+    }
+#undef DISPATCH_AR_FUSION
+}
+
+void fused_qknorm_allreduce_rope(fptr_t _fa,
+                                 const aiter_tensor_t& qkv_in,
+                                 const aiter_tensor_t& q_w,
+                                 const aiter_tensor_t& k_w,
+                                 const aiter_tensor_t& q_out,
+                                 const aiter_tensor_t& k_out,
+                                 const aiter_tensor_t& v_out,
+                                 const aiter_tensor_t& cos_sin_cache,
+                                 const aiter_tensor_t& position_ids,
+                                 int64_t head_dim,
+                                 int64_t rotary_dim,
+                                 double eps,
+                                 int64_t reg_ptr,
+                                 int64_t reg_bytes)
+{
+    HipDeviceGuard device_guard(qkv_in.device_id);
+    hipStream_t stream   = aiter::getCurrentHIPStream();
+    auto dtype           = qkv_in.dtype();
+    int64_t hidden_dim_q = q_w.numel();
+    int64_t hidden_dim_k = k_w.numel();
+    int64_t token_num    = qkv_in.size(0);
+    int64_t hidden_dim_v = qkv_in.size(1) - (hidden_dim_q + hidden_dim_k);
+    auto fa              = reinterpret_cast<aiter::CustomAllreduce*>(_fa);
+    int64_t data_bytes   = qkv_in.numel() * qkv_in.element_size();
+    void* inp_ptr        = qkv_in.data_ptr();
+
+    if(qkv_in.dtype() != cos_sin_cache.dtype())
+        throw std::runtime_error("fused_qknorm_allreduce_rope requires cos_sin_cache dtype to match qkv_in dtype");
+    if(position_ids.dtype() != AITER_DTYPE_i64)
+        throw std::runtime_error("fused_qknorm_allreduce_rope requires int64 position_ids");
+    if(cos_sin_cache.dim() != 2 || cos_sin_cache.size(1) < rotary_dim)
+        throw std::runtime_error("fused_qknorm_allreduce_rope expects cos_sin_cache shape [max_pos, rotary_dim]");
+
+    if(reg_ptr != 0)
+    {
+        if(data_bytes > reg_bytes)
+            throw std::runtime_error("registered buffer is too small to contain the input");
+        HIP_CALL(hipMemcpyAsync((void*)reg_ptr, qkv_in.data_ptr(), data_bytes,
+                                hipMemcpyDeviceToDevice, stream));
+        inp_ptr = (void*)reg_ptr;
+    }
+
+#define DISPATCH_AR_ROPE_FUSION(DTYPE)                                                               \
+    {                                                                                                \
+        fa->dispatchFusedQKNormAllReduce<DTYPE, true>(stream,                                        \
+                                                reinterpret_cast<DTYPE*>(inp_ptr),                   \
+                                                reinterpret_cast<DTYPE*>(q_w.data_ptr()),            \
+                                                reinterpret_cast<DTYPE*>(k_w.data_ptr()),            \
+                                                reinterpret_cast<DTYPE*>(q_out.data_ptr()),          \
+                                                reinterpret_cast<DTYPE*>(k_out.data_ptr()),          \
+                                                reinterpret_cast<DTYPE*>(v_out.data_ptr()),          \
+                                                token_num,                                           \
+                                                hidden_dim_q,                                        \
+                                                hidden_dim_k,                                        \
+                                                hidden_dim_v,                                        \
+                                                eps,                                                 \
+                                                reinterpret_cast<DTYPE*>(cos_sin_cache.data_ptr()),  \
+                                                reinterpret_cast<int64_t*>(position_ids.data_ptr()), \
+                                                head_dim,                                            \
+                                                rotary_dim);                                         \
+    }
+
+    switch(dtype)
+    {
+    case AITER_DTYPE_fp32: {
+        DISPATCH_AR_ROPE_FUSION(opus::fp32_t)
+        break;
+    }
+    case AITER_DTYPE_fp16: {
+        DISPATCH_AR_ROPE_FUSION(opus::fp16_t)
+        break;
+    }
+#if(__CUDA_ARCH__ >= 800 || !defined(__CUDA_ARCH__))
+    case AITER_DTYPE_bf16: {
+        DISPATCH_AR_ROPE_FUSION(opus::bf16_t)
+        break;
+    }
+#endif
+    default:
+        throw std::runtime_error("custom allreduce rope only supports float32, float16 and bfloat16");
+    }
+#undef DISPATCH_AR_ROPE_FUSION
+}
 
 } // namespace aiter

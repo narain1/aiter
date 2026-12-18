@@ -8,7 +8,7 @@
 #include <string>
 
 using RowwiseKernel = std::function<torch::Tensor(
-    torch::Tensor&, torch::Tensor&, torch::Tensor&, torch::Tensor&, torch::Tensor&)>;
+    torch::Tensor&, torch::Tensor&, torch::Tensor&, torch::Tensor&, torch::Tensor&, int)>;
 
 // For certain high priority shapes, we directly use the best kernel rather
 // than use heuristics.
@@ -45,17 +45,13 @@ RowwiseKernel rowwise_dispatch(int id)
         }
     }();
     
-    TORCH_CHECK(id < lookup.size(),
-                "Kernel id " + std::to_string(id) +
-                    " is out of range! (lookup.size()=" + std::to_string(lookup.size()) + ")");
+    // LDS filtering preserves candidate IDs, so the lookup can have holes.
+    // A missing candidate must never benchmark kernel 0 under the wrong ID.
     auto it = lookup.find(id);
-    // If we found an optimal kernel, use it.
-    if(it != lookup.end())
-    {
-        return it->second;
-    }
-    // Otherwise, use heuristics.
-    return lookup.find(0)->second;
+    TORCH_CHECK(it != lookup.end(),
+                "CK-Tile tuning kernel id " + std::to_string(id) +
+                    " is unavailable (unknown or filtered out before code generation)");
+    return it->second;
 }
 
 torch::Tensor gemm_a8w8_bpreshuffle_cktile_tune(torch::Tensor& XQ,
@@ -74,11 +70,12 @@ torch::Tensor gemm_a8w8_bpreshuffle_cktile_tune(torch::Tensor& XQ,
     int M      = XQ.size(0);
     int N      = WQ.size(0);
     int K      = XQ.size(1);
-    int KBatch = std::pow(2, splitK);
+    TORCH_CHECK(splitK >= 0, "splitK must be non-negative!");
+    int KBatch = 1 << splitK;
 
     if(Y.dtype() == at::ScalarType::BFloat16)
     {
-        rowwise_dispatch<F32, BF16>(kernelId)(XQ, WQ, x_scale, w_scale, Y);
+        rowwise_dispatch<F32, BF16>(kernelId)(XQ, WQ, x_scale, w_scale, Y, KBatch);
     }
     else
     {

@@ -5,24 +5,20 @@
 #include "gemm_a8w8_bpreshuffle_cktile_lookup.h"
 #include "gemm_a8w8_bpreshuffle_cktile_manifest.h"
 #include "gemm_common.h"
+#include "gemm_dispatch_utils.h"
 #include <cmath>
 
-using RowwiseKernel = std::function<torch::Tensor(
-    torch::Tensor&, torch::Tensor&, torch::Tensor&, torch::Tensor&, torch::Tensor&)>;
+using RowwiseKernel = torch::Tensor (*)(
+    torch::Tensor&, torch::Tensor&, torch::Tensor&, torch::Tensor&, torch::Tensor&, int);
 
-// Define a custom hash function for std::tuple<int, int, int>
-struct IntTupleHash
+struct RowwiseDispatchEntry
 {
-    size_t operator()(const std::tuple<int, int, int>& t) const
-    {
-        auto hash1 = std::hash<int>{}(std::get<0>(t));
-        auto hash2 = std::hash<int>{}(std::get<1>(t));
-        auto hash3 = std::hash<int>{}(std::get<2>(t));
-        return hash1 ^ hash2 ^ hash3;
-    }
+    RowwiseKernel kernel;
+    bool supports_m_padding;
+    bool supports_k_padding;
 };
 
-using RowwiseKernelMap = std::unordered_map<std::tuple<int, int, int>, RowwiseKernel, IntTupleHash>;
+using RowwiseKernelMap = GemmDispatchMap<RowwiseDispatchEntry>;
 
 template <typename DDataType, typename EDataType = DDataType>
 RowwiseKernel rowwise_heuristic_dispatch(int M, int N, int K)
@@ -41,7 +37,7 @@ static constexpr int nextPow2(unsigned int num)
 }
 
 template <typename DDataType, typename EDataType = DDataType>
-RowwiseKernel rowwise_dispatch(int M, int N, int K)
+RowwiseKernel rowwise_dispatch(int M, int N, int K, int lookup_k)
 {
     // For a given shape, either find the best kernel via lookup or heuristic.
     // For many small M shapes, we bucket them to the next largest kernel.
@@ -62,34 +58,39 @@ RowwiseKernel rowwise_dispatch(int M, int N, int K)
         }
     }();
 
+    const int cu_num           = get_device_cu_num();
+    const std::string_view gfx = get_device_gfx();
+
     // First check if this shape(M,N,K) is available in the direct lookup.
-    auto it = lookup.find({M, N, K});
+    auto it = lookup.find({gfx, cu_num, M, N, lookup_k});
     // If we found an optimal kernel, use it.
-    if(it != lookup.end())
+    if(it != lookup.end() && (K == lookup_k || it->second.supports_k_padding))
     {
-        return it->second;
+        return it->second.kernel;
     }
 
     int padded_m = M;
 
     // Fine-grained search
-    padded_m = getPaddedM(M, N, K, 0);
+    padded_m = getPaddedM(M, N, lookup_k, 0);
     // Second check if this shape(padded_m,N,K) is available in the direct lookup.
-    it = lookup.find({padded_m, N, K});
+    it = lookup.find({gfx, cu_num, padded_m, N, lookup_k});
     // If we found an optimal kernel, use it.
-    if(it != lookup.end())
+    if(it != lookup.end() && it->second.supports_m_padding &&
+       (K == lookup_k || it->second.supports_k_padding))
     {
-        return it->second;
+        return it->second.kernel;
     }
 
     // Coarse-grained search
-    padded_m = getPaddedM(M, N, K, 1);
+    padded_m = getPaddedM(M, N, lookup_k, 1);
     // Third check if this shape(padded_m,N,K) is available in the direct lookup.
-    it = lookup.find({padded_m, N, K});
+    it = lookup.find({gfx, cu_num, padded_m, N, lookup_k});
     // If we found an optimal kernel, use it.
-    if(it != lookup.end())
+    if(it != lookup.end() && it->second.supports_m_padding &&
+       (K == lookup_k || it->second.supports_k_padding))
     {
-        return it->second;
+        return it->second.kernel;
     }
 
     // Otherwise, use heuristics.
@@ -100,22 +101,32 @@ torch::Tensor gemm_a8w8_bpreshuffle_cktile(torch::Tensor& XQ,
                                            torch::Tensor& WQ,
                                            torch::Tensor& x_scale,
                                            torch::Tensor& w_scale,
-                                           torch::Tensor& Y)
+                                           torch::Tensor& Y,
+                                           int splitK)
 {
     TORCH_CHECK(XQ.dtype() == WQ.dtype(), "Weights and activations should have the same dtype!");
     TORCH_CHECK(x_scale.dtype() == w_scale.dtype(), "Scales should have the same dtype!");
+    TORCH_CHECK(splitK >= 0, "splitK must be non-negative!");
 
-    int M = XQ.size(0);
-    int N = WQ.size(0);
-    int K = XQ.size(1);
+    int M      = XQ.size(0);
+    int N      = WQ.size(0);
+    int K      = XQ.size(1);
+    int WQK    = WQ.size(1);
+    int KBatch = 1 << splitK;
+
+    TORCH_CHECK(WQK >= K,
+                "gemm_a8w8_bpreshuffle_cktile requires WQ K >= XQ K, got WQ K=",
+                WQK,
+                ", XQ K=",
+                K);
 
     if(x_scale.dtype() == at::ScalarType::Float && Y.dtype() == at::ScalarType::Half)
     {
-        rowwise_dispatch<F32, F16>(M, N, K)(XQ, WQ, x_scale, w_scale, Y);
+        rowwise_dispatch<F32, F16>(M, N, K, WQK)(XQ, WQ, x_scale, w_scale, Y, KBatch);
     }
     else if(x_scale.dtype() == at::ScalarType::Float && Y.dtype() == at::ScalarType::BFloat16)
     {
-        rowwise_dispatch<F32, B16>(M, N, K)(XQ, WQ, x_scale, w_scale, Y);
+        rowwise_dispatch<F32, B16>(M, N, K, WQK)(XQ, WQ, x_scale, w_scale, Y, KBatch);
     }
     else
     {

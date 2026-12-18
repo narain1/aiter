@@ -1,23 +1,67 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+import argparse
 import os
 import sys
-import aiter
+from typing import Any, ClassVar
+
 import pandas as pd
 import torch
 import torch.nn.functional as F
-from aiter import dtypes
-from aiter.jit.core import AITER_CONFIG_GEMM_A8W8_BPRESHUFFLE, AITER_CSRC_DIR
-from aiter.utility.base_tuner import GemmCommonTuner
-from aiter.ops.shuffle import shuffle_weight
 from gemm_a8w8_bpreshuffle_common import kernels_list as kernels_list_ck
 
-import argparse
+import aiter
+from aiter import dtypes
+from aiter.jit.core import (
+    AITER_CONFIG_GEMM_A8W8_BPRESHUFFLE,
+    AITER_CSRC_DIR,
+    get_asm_dir,
+)
+from aiter.jit.utils.chip_info import get_cu_num
+from aiter.ops.shuffle import shuffle_weight
+from aiter.utility.base_tuner import GemmCommonTuner
 from aiter.utility.mp_tuner import mp_tuner
-from aiter.jit.core import get_asm_dir
 
 sys.path.insert(0, f"{AITER_CSRC_DIR}/cktile_gemm_a8w8_bpreshuffle/")
-from gemm_a8w8_bpreshuffle_cktile_common import kernels_list as kernels_list_cktile
+from gemm_a8w8_bpreshuffle_cktile_common import (
+    BLOCK_PER_CU_MAX,
+    DEFAULT_PIPELINE,
+    filter_lds_kernels,
+)
+from gemm_a8w8_bpreshuffle_cktile_common import (
+    kernels_list as kernels_list_cktile,
+)
+
+from aiter.ops.flydsl.gemm_kernels import flydsl_preshuffle_gemm_a8
+from aiter.ops.flydsl.gemm_tune.flydsl_gemm_a8w8_bpreshuffle_common import (
+    PIPELINES as FLYDSL_PIPELINES,
+)
+from aiter.ops.flydsl.gemm_tune.flydsl_gemm_a8w8_bpreshuffle_common import (
+    ensure_int8_4wave_candidates,
+    k_split_candidates,
+    kernel_name_for_quant_dtype,
+)
+from aiter.ops.flydsl.gemm_tune.flydsl_gemm_a8w8_bpreshuffle_common import (
+    kernels_list as kernels_list_flydsl,
+)
+from aiter.ops.flydsl.gemm_tune.flydsl_gemm_a8w8_bpreshuffle_common import (
+    kernels_list_8wave as kernels_list_flydsl_8wave,
+)
+from aiter.ops.flydsl.gemm_tune.flydsl_gemm_a8w8_bpreshuffle_common import (
+    kernels_list_int8_4wave as kernels_list_flydsl_int8_4wave,
+)
+
+
+def get_valid_asm_splitK_list(K: int, max_splitK: int, tile_k: int = 128):
+    """Filter splitK values to only those that produce valid TileK-aligned partitions."""
+    valid = []
+    for sk in range(1, max_splitK + 1):
+        k_per_split = (K + sk - 1) // sk
+        k_per_split_aligned = ((k_per_split + tile_k - 1) // tile_k) * tile_k
+        actual_ksplit = (K + k_per_split_aligned - 1) // k_per_split_aligned
+        if actual_ksplit == sk:
+            valid.append(sk)
+    return valid if valid else [1]
 
 
 def checkClose(a, b, rtol=1e-3, atol=0.01):
@@ -27,10 +71,7 @@ def checkClose(a, b, rtol=1e-3, atol=0.01):
         return True
     else:
         percent = (a[mask]).numel() / a.numel()
-        if percent > 0.01:
-            return False
-        else:
-            return True
+        return not percent > 0.01
 
 
 def run_torch(x, weight, x_scale, w_scale, bias=None, dtype=torch.bfloat16):
@@ -84,6 +125,101 @@ def run_gemm_a8w8_asm(
     )
 
 
+def run_gemm_flydsl(x, weight_shuffle, x_scale, w_scale, out, kernel_id, k_split=1):
+    ki = kernels_list_flydsl[kernel_id]
+    flydsl_preshuffle_gemm_a8(
+        x,
+        weight_shuffle,
+        x_scale,
+        w_scale,
+        out,
+        ki.tile_m,
+        ki.tile_n,
+        ki.tile_k,
+        ki.use_async_copy,
+        ki.waves_per_eu,
+        ki.xcd_swizzle,
+        ki.lds_stage,
+        ki.enable_scheduler,
+        split_k=k_split,
+    )
+    return out
+
+
+def run_gemm_flydsl_8wave(
+    x, weight_shuffle, x_scale, w_scale, out, kernel_id, k_split=1
+):
+    from aiter.ops.flydsl.gemm_a8w8_bpreshuffle_8wave import flydsl_8wave_gemm_a8
+
+    ki = kernels_list_flydsl_8wave[kernel_id]
+    flydsl_8wave_gemm_a8(
+        x,
+        weight_shuffle,
+        x_scale,
+        w_scale,
+        out,
+        ki.block_m,
+        ki.block_n,
+        waves_per_eu=ki.waves_per_eu,
+        xcd_swizzle=ki.xcd_swizzle,
+    )
+    return out
+
+
+def run_gemm_flydsl_int8_4wave(
+    x, weight_shuffle, x_scale, w_scale, out, kernel_id, k_split=1
+):
+    from aiter.ops.flydsl.gemm_a8w8_bpreshuffle_4wave import (
+        run_gemm_a8w8_bpreshuffle_4wave,
+    )
+
+    if k_split != 1:
+        raise ValueError("4-wave INT8 does not support split-K")
+    ensure_int8_4wave_candidates(get_cu_num(), x.shape[-1])
+    ki = kernels_list_flydsl_int8_4wave[kernel_id]
+    return run_gemm_a8w8_bpreshuffle_4wave(
+        x, weight_shuffle, x_scale, w_scale, out, ki.name, None
+    )
+
+
+_FLYDSL_PIPELINE_RUNNERS = {
+    "preshuffle": run_gemm_flydsl,
+    "8wave": run_gemm_flydsl_8wave,
+    "int8_4wave": run_gemm_flydsl_int8_4wave,
+}
+
+# The tuner speaks torch dtypes while Pipeline.q_dtypes_w uses short names.
+_Q_DTYPE_W_NAMES = {dtypes.fp8: "fp8", dtypes.i8: "int8"}
+
+
+def run_gemm_flydsl_gfx1250(x, weight_shuffle, x_scale, w_scale, out, kernel_id):
+    from aiter.ops.flydsl.bpreshuffle_gemm_gfx1250 import (
+        run_preshuffle_gemm_a8_gfx1250,
+    )
+    from aiter.ops.flydsl.gemm_tune.flydsl_gemm_a8w8_bpreshuffle_wmma_common import (
+        kernels_list as kernels_list_flydsl_wmma,
+    )
+
+    ki = kernels_list_flydsl_wmma[kernel_id]
+    run_preshuffle_gemm_a8_gfx1250(
+        x,
+        weight_shuffle,
+        x_scale,
+        w_scale,
+        out,
+        ki.tile_m,
+        ki.tile_n,
+        ki.tile_k,
+        num_buffers=ki.num_buffers,
+        split_k=ki.split_k,
+        cluster_m=ki.cluster_m,
+        cluster_n=ki.cluster_n,
+        m_warp=ki.m_warp,
+        n_warp=ki.n_warp,
+    )
+    return out
+
+
 def generate_data(
     m, n, k, seed, dtype=dtypes.bf16, q_dtype_w=dtypes.fp8, is_asm=False, device="cuda"
 ):
@@ -107,38 +243,39 @@ def generate_data(
         bias = torch.zeros(1, n, dtype=dtype, device=device)
         bias_f32 = bias.to(dtypes.fp32)
     out = torch.empty(m, n, dtype=dtype, device=device)
-    return x, weight_shuffle, x_scale, w_scale, out, weight, bias_f32
-
-
-def generate_data_asm(
-    m, n, k, seed, dtype=dtypes.bf16, q_dtype_w=dtypes.i8, device="cuda"
-):
-    torch.manual_seed(seed)
-    x = torch.randn((m, k), dtype=dtype, device=device)
-    weight = torch.randn((n, k), dtype=dtype, device=device)
-    x, x_scale = aiter.pertoken_quant(x, quant_dtype=q_dtype_w)
-    weight, w_scale = aiter.pertoken_quant(weight, quant_dtype=q_dtype_w)
-    weight_shuffle = shuffle_weight(weight, layout=(32, 16))
-    bias = torch.rand([1, n], dtype=dtype, device=device)
-    bias_f32 = bias.to(dtypes.fp32)
-    out = torch.empty(m, n, dtype=dtype, device=device)
-    return x, weight, weight_shuffle, x_scale, w_scale, out, bias_f32
+    return {
+        "x": x,
+        "weight_shuffle": weight_shuffle,
+        "x_scale": x_scale,
+        "w_scale": w_scale,
+        "out": out,
+        "weight": weight,
+        "bias_f32": bias_f32,
+    }
 
 
 def libtype_list(string):
     values = string.split(",")
     for value in values:
-        if value not in ["all", "asm", "ck", "cktile"]:
+        if value not in ["all", "asm", "ck", "cktile", "flydsl"]:
             raise argparse.ArgumentTypeError(f"Invalid libtype: {value}")
     return values
 
 
 class GemmA8W8BpreShuffleTuner(GemmCommonTuner):
-    ARG_DEFAULTS = {
+    ARG_DEFAULTS: ClassVar[dict[str, Any]] = {
         **GemmCommonTuner.ARG_DEFAULTS,
         "tune_file": f"{AITER_CONFIG_GEMM_A8W8_BPRESHUFFLE}",
         "untune_file": "aiter/configs/a8w8_bpreshuffle_untuned_gemm.csv",
+        "config_env_name": "AITER_CONFIG_GEMM_A8W8_BPRESHUFFLE",
     }
+
+    def _clear_op_caches(self):
+        from aiter.ops import gemm_op_a8w8 as _op
+
+        _op.get_GEMM_config_with_quant_type.cache_clear()
+        _op._GEMM_QUANT_TYPE_CACHE.clear()
+        _op._GEMM_QUANT_TYPE_HAS_GFX.clear()
 
     def _setup_specific_arguments(self):
         self.parser.add_argument(
@@ -148,7 +285,15 @@ class GemmA8W8BpreShuffleTuner(GemmCommonTuner):
             type=libtype_list,
             default=["all"],
             required=False,
-            help="choose libtype to be tuned, support ['all', 'asm', 'ck', 'cktile']",
+            help="choose libtype to be tuned, support ['all', 'asm', 'ck', 'cktile', 'flydsl']",
+        )
+
+        self.parser.add_argument(
+            "--blockPerCu",
+            nargs="+",
+            type=int,
+            default=list(range(1, BLOCK_PER_CU_MAX + 1)),
+            help="List of BlockPerCu values to tune (CKTile only)",
         )
 
     def calculate(self, results, bpes=(1, 1, 2)):
@@ -164,6 +309,13 @@ class GemmA8W8BpreShuffleTuner(GemmCommonTuner):
             if kernelId < 0 or kernelId > len(kernels_list_cktile):
                 return None
             kernelList = kernels_list_cktile
+        elif libtype == "flydsl":
+            # Several candidate tables share this libtype; their id ranges are
+            # disjoint (see KERNEL_ID_BASE_8WAVE), so ask each in turn.
+            for pipe in FLYDSL_PIPELINES:
+                if kernelId in pipe.kernels_list:
+                    return pipe.kernels_list[kernelId].name
+            return None
         else:
             return None
         return kernelList[kernelId].name
@@ -187,26 +339,27 @@ class GemmA8W8BpreShuffleTuner(GemmCommonTuner):
 
     def get_asm_gemm_i8_tasks(self, info_keys, useSplitK, kernel_id_start, seed=0):
         task = []
-        cu_num, M, N, K, q_dtype_w = info_keys
+        _gfx, _cu_num, M, N, K, q_dtype_w = info_keys
         if eval(q_dtype_w) != dtypes.i8:
             return task
         asm_kernel_list_csv = f"{get_asm_dir()}/i8gemm/i8gemm_bf16_perTokenI8.csv"
         asm_kernels = self.get_asm_kernels(asm_kernel_list_csv)
-        asm_tiles = [key for key in asm_kernels.keys()]
+        asm_tiles = [key for key in asm_kernels]
 
-        gemm_asm_data_idx = [0, 1, 2, 3, 4, 6]  # input index in generate_data
-        torch_data_idx = [0, 5, 2, 3, 6]
+        gemm_asm_keys = ["x", "weight_shuffle", "x_scale", "w_scale", "out", "bias_f32"]
+        ref_keys = ["x", "weight", "x_scale", "w_scale", "bias_f32"]
         asm_kernels_id = kernel_id_start
         for key in asm_tiles:
             tile_m, tile_n, splitk = key
-            maxsplitK = 8 if useSplitK else 1
             kernelName = asm_kernels.get((tile_m, tile_n, splitk), [])
             if len(kernelName) == 0:
                 print(f"no kernel name for ({tile_m}, {tile_n})!!!!")
                 continue
-            if splitk == 0:
-                maxsplitK = 1
-            for splitK in range(1, maxsplitK + 1):
+            if useSplitK and splitk != 0:
+                splitK_list = get_valid_asm_splitK_list(K, 8)
+            else:
+                splitK_list = [1]
+            for splitK in splitK_list:
                 kernel_name = kernelName[0]
                 info = (info_keys, asm_kernels_id, splitK, kernel_name, "asm")
                 task.append(
@@ -216,7 +369,7 @@ class GemmA8W8BpreShuffleTuner(GemmCommonTuner):
                         (M, N, K, seed, dtypes.bf16, eval(q_dtype_w), True),
                         run_gemm_a8w8_asm,
                         (
-                            gemm_asm_data_idx,
+                            gemm_asm_keys,
                             kernel_name,
                             dtypes.bf16,
                             True,
@@ -228,13 +381,17 @@ class GemmA8W8BpreShuffleTuner(GemmCommonTuner):
                         },
                         run_torch,
                         (
-                            torch_data_idx,
+                            ref_keys,
                             dtypes.bf16,
                         ),
                         {},
                         None,
                         1e-2,
                         0.01,
+                        None,
+                        None,
+                        ("out",),
+                        None,
                     )
                 )
             asm_kernels_id = asm_kernels_id + 1
@@ -246,31 +403,34 @@ class GemmA8W8BpreShuffleTuner(GemmCommonTuner):
         useSplitK,
         seed,
     ):
-        cu_num, M, N, K, q_dtype_w = info_keys
+        _gfx, _cu_num, M, N, K, q_dtype_w = info_keys
         if eval(q_dtype_w) != dtypes.fp8:
             print(
                 f"Warning: q_dtype_w only support {dtypes.fp8}, actual q_dtype_w is {q_dtype_w}!"
             )
             return []
-        kernels_num = len(kernels_list_cktile)
-        gemm_a8w8_idx = [0, 1, 2, 3, 4]  # input index in generate_data
-        ref_data_idx = [0, 5, 2, 3, 6]
+        filtered_cktile = {
+            k: v
+            for k, v in filter_lds_kernels(kernels_list_cktile).items()
+            if v.BlockPerCu in args.blockPerCu
+        }
+        # Every cktile pipeline consumes the same host-side data: B preshuffled
+        # with shuffle_weight(16, 16) plus the native per-token (M,) and
+        # per-channel (N,) fp32 scale vectors. rowcol_wp_v2 reads those scales
+        # through CK's RowColQuant windows, so there is nothing to replicate.
+        gemm_keys = ["x", "weight_shuffle", "x_scale", "w_scale", "out"]
+        ref_keys = ["x", "weight", "x_scale", "w_scale", "bias_f32"]
         tasks_ck = []
-        for i in range(kernels_num):
-            kernel = kernels_list_cktile[i]
-            maxsplitK = (
-                aiter.compute_gemm_SplitK(
-                    M,
-                    N,
-                    K,
-                    kernel.MTile,
-                    kernel.NTile,
-                    kernel.KTile,
-                )
-                if useSplitK
-                else 0
-            )
-            for splitK in range(maxsplitK + 1):
+        for i, kernel in filtered_cktile.items():
+            # Non-default pipelines are instantiated with the pads clamped
+            # false, so only offer them for tile-divisible shapes.
+            if getattr(kernel, "sPipeline", DEFAULT_PIPELINE) != DEFAULT_PIPELINE and (
+                M % kernel.MTile or N % kernel.NTile or K % kernel.KTile
+            ):
+                continue
+            # cktile's flatmm accumulates into E without clearing it, so k_batch
+            # stays 1 regardless of --splitK.
+            for splitK in range(1):
                 info = (info_keys, i, splitK, "", "cktile")
                 tasks_ck.append(
                     (
@@ -279,7 +439,7 @@ class GemmA8W8BpreShuffleTuner(GemmCommonTuner):
                         (M, N, K, seed, dtypes.bf16, eval(q_dtype_w)),
                         run_gemm_a8w8_bpreshuffle_cktile,
                         (
-                            gemm_a8w8_idx,
+                            gemm_keys,
                             i,
                             splitK,
                         ),
@@ -289,13 +449,16 @@ class GemmA8W8BpreShuffleTuner(GemmCommonTuner):
                         },
                         run_torch,
                         (
-                            ref_data_idx,
+                            ref_keys,
                             dtypes.bf16,
                         ),
                         {},
                         None,
                         1e-2,
                         0.01,
+                        None,
+                        None,
+                        ("out",),
                     )
                 )
         return tasks_ck
@@ -306,15 +469,15 @@ class GemmA8W8BpreShuffleTuner(GemmCommonTuner):
         useSplitK,
         seed,
     ):
-        cu_num, M, N, K, q_dtype_w = info_keys
+        _gfx, _cu_num, M, N, K, q_dtype_w = info_keys
         if eval(q_dtype_w) != dtypes.fp8:
             print(
                 f"Warning: q_dtype_w only support {dtypes.fp8}, actual q_dtype_w is {q_dtype_w}!"
             )
             return []
         kernels_num = len(kernels_list_ck)
-        gemm_a8w8_idx = [0, 1, 2, 3, 4]  # input index in generate_data
-        ref_data_idx = [0, 5, 2, 3, 6]
+        gemm_keys = ["x", "weight_shuffle", "x_scale", "w_scale", "out"]
+        ref_keys = ["x", "weight", "x_scale", "w_scale", "bias_f32"]
         tasks_ck = []
         for i in range(kernels_num):
             kernel = kernels_list_ck[i]
@@ -339,7 +502,7 @@ class GemmA8W8BpreShuffleTuner(GemmCommonTuner):
                         (M, N, K, seed, dtypes.bf16, eval(q_dtype_w)),
                         run_gemm_a8w8_bpreshuffle,
                         (
-                            gemm_a8w8_idx,
+                            gemm_keys,
                             i,
                             splitK,
                         ),
@@ -349,16 +512,155 @@ class GemmA8W8BpreShuffleTuner(GemmCommonTuner):
                         },
                         run_torch,
                         (
-                            ref_data_idx,
+                            ref_keys,
                             dtypes.bf16,
                         ),
                         {},
                         None,
                         1e-2,
                         0.01,
+                        None,
+                        None,
+                        ("out",),
                     )
                 )
         return tasks_ck
+
+    def get_flydsl_gemm_a8w8_bpreshuffle_tune_task(
+        self,
+        info_keys,
+        useSplitK,
+        seed,
+    ):
+        gfx, cu_num, M, N, K, q_dtype_w = info_keys
+
+        if gfx == "gfx1250":
+            return self._get_flydsl_tune_task_gfx1250(info_keys, seed)
+
+        q_dtype_eval = eval(q_dtype_w)
+        q_dtype_name = _Q_DTYPE_W_NAMES.get(q_dtype_eval)
+        if q_dtype_name is None:
+            print(f"[FlyDSL] unsupported q_dtype_w {q_dtype_w}, skipping")
+            return []
+
+        gemm_flydsl_keys = ["x", "weight_shuffle", "x_scale", "w_scale", "out"]
+        ref_keys = ["x", "weight", "x_scale", "w_scale", "bias_f32"]
+        tasks = []
+        if q_dtype_name == "int8":
+            ensure_int8_4wave_candidates(cu_num, K)
+
+        # One pass per pipeline, in PIPELINES order.
+        # Sweeping them under one libtype is what lets a single
+        # ``--libtype flydsl`` run compare them and pick one winner per shape;
+        # only the candidate table, the predicate and the runner differ.
+        for pipe in FLYDSL_PIPELINES:
+            runner_entry = _FLYDSL_PIPELINE_RUNNERS.get(pipe.name)
+            if runner_entry is None:
+                print(f"[FlyDSL] no runner registered for pipeline {pipe.name!r}")
+                continue
+            runner = runner_entry
+            if q_dtype_name not in pipe.q_dtypes_w:
+                continue
+            if not pipe.kernels_list:
+                continue
+            for i in sorted(pipe.kernels_list.keys()):
+                ki = pipe.kernels_list[i]
+                if hasattr(ki, "cu_num") and ki.cu_num != cu_num:
+                    continue
+                if not pipe.fits(ki, M, N, K):
+                    continue
+                for ks in [1] + (
+                    k_split_candidates(ki, M, N, K, cu_num=self.get_cu_num())
+                    if useSplitK and pipe.name == "preshuffle"
+                    else []
+                ):
+                    base_name = kernel_name_for_quant_dtype(ki, q_dtype_name)
+                    name = base_name if ks == 1 else f"{base_name}_ks{ks}"
+                    tasks.append(
+                        (
+                            (info_keys, i, 0 if ks == 1 else ks, name, "flydsl"),
+                            generate_data,
+                            (M, N, K, seed, dtypes.bf16, q_dtype_eval),
+                            runner,
+                            (
+                                gemm_flydsl_keys,
+                                i,
+                                ks,
+                            ),
+                            {
+                                "num_warmup": args.warmup,
+                                "num_iters": args.iters,
+                            },
+                            run_torch,
+                            (
+                                ref_keys,
+                                dtypes.bf16,
+                            ),
+                            {},
+                            None,
+                            1e-2,
+                            0.01,
+                            None,
+                            None,
+                            ("out",),
+                        )
+                    )
+        return tasks
+
+    def _get_flydsl_tune_task_gfx1250(self, info_keys, seed):
+        """gfx1250 WMMA ptpc tuning tasks for the FlyDSL libtype."""
+        _gfx, _cu_num, M, N, K, q_dtype_w = info_keys
+        if eval(q_dtype_w) != dtypes.fp8:
+            print(
+                f"[FlyDSL][gfx1250] WMMA ptpc supports fp8 only, skipping {q_dtype_w}"
+            )
+            return []
+        from aiter.ops.flydsl.gemm_tune.flydsl_gemm_a8w8_bpreshuffle_wmma_common import (
+            kernel_fits_shape as kernel_fits_shape_wmma,
+        )
+        from aiter.ops.flydsl.gemm_tune.flydsl_gemm_a8w8_bpreshuffle_wmma_common import (
+            kernels_list as kernels_list_flydsl_wmma,
+        )
+
+        if not kernels_list_flydsl_wmma:
+            return []
+        gemm_keys = ["x", "weight_shuffle", "x_scale", "w_scale", "out"]
+        ref_keys = ["x", "weight", "x_scale", "w_scale", "bias_f32"]
+        tasks = []
+        for i in sorted(kernels_list_flydsl_wmma.keys()):
+            ki = kernels_list_flydsl_wmma[i]
+            if not kernel_fits_shape_wmma(ki, M, N, K):
+                continue
+            info = (info_keys, i, 0, ki.name, "flydsl")
+            tasks.append(
+                (
+                    info,
+                    generate_data,
+                    (M, N, K, seed, dtypes.bf16, dtypes.fp8),
+                    run_gemm_flydsl_gfx1250,
+                    (
+                        gemm_keys,
+                        i,
+                    ),
+                    {
+                        "num_warmup": args.warmup,
+                        "num_iters": args.iters,
+                    },
+                    run_torch,
+                    (
+                        ref_keys,
+                        dtypes.bf16,
+                    ),
+                    {},
+                    None,
+                    1e-2,
+                    0.01,
+                    None,
+                    None,
+                    ("out",),
+                )
+            )
+        return tasks
 
     def tune(
         self,
@@ -366,24 +668,23 @@ class GemmA8W8BpreShuffleTuner(GemmCommonTuner):
         tunedf,
         args,
     ):
-        issorted = args.sort
         useSplitK = args.splitK
         mp_num = args.mp
-        shape_grouped = False
+        shape_grouped = args.shape_grouped
         errRatio = args.errRatio
         cu_num = self.get_cu_num()
+        gfx = self.get_gfx()
         task = []
         tasks_data = []  # [(kernel_nums, datas)]
-        seed = 10000
+        seed = 0
         for i in range(len(untunedf)):
             M = untunedf.loc[i, "M"]
             N = untunedf.loc[i, "N"]
             K = untunedf.loc[i, "K"]
             q_dtype_w = untunedf.loc[i, "q_dtype_w"]
             seed = seed + 1
-            total_kernel_nums = 0
-            # kernels_num = len(kernels_list_ck)
-            info_keys = (cu_num, M, N, K, q_dtype_w)
+            prev_task_count = len(task)
+            info_keys = (gfx, cu_num, M, N, K, q_dtype_w)
             if "all" in args.libtype or "ck" in args.libtype:
                 task.extend(
                     self.get_ck_gemm_a8w8_bpreshuffle_tune_task(
@@ -402,10 +703,18 @@ class GemmA8W8BpreShuffleTuner(GemmCommonTuner):
                 )
             if "all" in args.libtype or "asm" in args.libtype:
                 task.extend(self.get_asm_gemm_i8_tasks(info_keys, useSplitK, 0, seed))
+            if "all" in args.libtype or "flydsl" in args.libtype:
+                task.extend(
+                    self.get_flydsl_gemm_a8w8_bpreshuffle_tune_task(
+                        info_keys,
+                        useSplitK,
+                        seed,
+                    )
+                )
 
-            total_kernel_nums = len(task)
+            shape_kernel_nums = len(task) - prev_task_count
 
-            tasks_data.append((total_kernel_nums, ()))
+            tasks_data.append((shape_kernel_nums, ()))
         ret = []
         if task:
             ret = mp_tuner(
@@ -423,6 +732,7 @@ class GemmA8W8BpreShuffleTuner(GemmCommonTuner):
 
     def result_to_df(self, results):
         resultdf = pd.DataFrame(columns=self.columns)
+        rows = []
         for el in results:
             info, time, err_ratio = el
             keys, kernelId, splitK, kernelName, libtype = info
@@ -454,17 +764,96 @@ class GemmA8W8BpreShuffleTuner(GemmCommonTuner):
                     "bw": [bw],
                 }
             )
-            temp = pd.DataFrame(key_dict)
-            if resultdf.empty:
-                resultdf = temp
-            else:
-                resultdf = pd.concat([resultdf, temp], ignore_index=True)
+            rows.append(key_dict)
+        # Build the frame once. Concatenating per row is O(n^2) in both time and
+        # allocation: with -o2 (profile of every candidate) a 42-shape x ~600
+        # candidate run spends hours here AFTER all GPU work is done.
+        if rows:
+            resultdf = pd.concat([pd.DataFrame(r) for r in rows], ignore_index=True)
         return resultdf
+
+    def run_config(self, args):
+        from aiter.ops.gemm_op_a8w8 import gemm_a8w8_ASM, gemm_a8w8_bpreshuffle
+        from aiter.test_common import checkAllclose, run_perftest
+
+        untunedf = self.untunedf
+        results = []
+        for i in range(len(untunedf)):
+            row = untunedf.iloc[i]
+            M = int(row["M"])
+            N = int(row["N"])
+            K = int(row["K"])
+            q_dtype_w = row["q_dtype_w"]
+            shape_str = f"({M}, {N}, {K}, {q_dtype_w})"
+            allowed_err_ratio, allowed_err_ratio_desc = (
+                self._get_run_config_err_ratio_limit(row, args)
+            )
+            try:
+                q_dtype = eval(q_dtype_w)
+                libtype = str(row.get("libtype", "")).strip()
+                # Legacy INT8 rows are ASM whatever their libtype holds (blank
+                # reads as NaN, a table merge fills 0). gfx950 also ships FlyDSL
+                # INT8 rows, which run through gemm_a8w8_bpreshuffle instead.
+                is_asm = q_dtype == dtypes.i8 and libtype != "flydsl"
+                gd = generate_data(
+                    M,
+                    N,
+                    K,
+                    0,
+                    dtypes.bf16,
+                    q_dtype,
+                    is_asm,
+                )
+                x = gd["x"]
+                weight_shuffle = gd["weight_shuffle"]
+                x_scale = gd["x_scale"]
+                w_scale = gd["w_scale"]
+                out = gd["out"]
+                weight = gd["weight"]
+                bias_f32 = gd["bias_f32"]
+                if is_asm:
+                    out, us = run_perftest(
+                        gemm_a8w8_ASM,
+                        x,
+                        weight_shuffle,
+                        x_scale,
+                        w_scale,
+                        bias_f32,
+                        num_warmup=args.warmup,
+                        num_iters=args.iters,
+                    )
+                else:
+                    out, us = run_perftest(
+                        gemm_a8w8_bpreshuffle,
+                        x,
+                        weight_shuffle,
+                        x_scale,
+                        w_scale,
+                        num_warmup=args.warmup,
+                        num_iters=args.iters,
+                    )
+                ref = run_torch(x, weight, x_scale, w_scale, dtype=dtypes.bf16)
+                err_ratio = checkAllclose(
+                    out.to(dtypes.bf16), ref, msg=f"run_config {shape_str}"
+                )
+                status = (
+                    "ok"
+                    if err_ratio <= allowed_err_ratio
+                    else f"mismatch:err_ratio={err_ratio:.6g}(>{allowed_err_ratio_desc})"
+                )
+                results.append({"shape": shape_str, "e2e_us": us, "status": status})
+            except Exception as e:  # noqa: BLE001
+                results.append(
+                    {"shape": shape_str, "e2e_us": -1, "status": f"error:{e}"}
+                )
+            finally:
+                torch.cuda.empty_cache()
+        return results
 
 
 if __name__ == "__main__":
     ## use default key and resultList
-    key = ["cu_num", "M", "N", "K", "q_dtype_w"]
+    key = ["gfx", "cu_num", "M", "N", "K", "q_dtype_w"]
     resultList = [
         "libtype",
         "kernelId",
